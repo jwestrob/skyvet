@@ -24,7 +24,7 @@ KMS_TO_KPC_PER_MYR = 1.0 / KPC_PER_MYR_TO_KMS
 
 # Default 3-component axisymmetric Milky Way potential parameters:
 # Hernquist bulge + Miyamoto-Nagai disk + spherical NFW halo
-# Produces v_circ(8.122 kpc) ~ 228.5 km/s and v_esc(8.122 kpc) ~ 541 km/s.
+# Produces v_circ(8.122 kpc) = 230.01 km/s and v_esc(8.122 kpc) = 557.82 km/s.
 DEFAULT_MW_PARAMS = (
     5.00e9,   # M_bul [M_sun]
     0.60,     # a_bul [kpc]
@@ -41,7 +41,7 @@ DEFAULT_MW_PARAMS = (
 # ===========================================================================
 
 
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def _lower_bound(arr: np.ndarray, val: float) -> int:
     lo = 0
     hi = arr.shape[0]
@@ -54,7 +54,7 @@ def _lower_bound(arr: np.ndarray, val: float) -> int:
     return lo
 
 
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def _upper_bound(arr: np.ndarray, val: float) -> int:
     lo = 0
     hi = arr.shape[0]
@@ -67,7 +67,7 @@ def _upper_bound(arr: np.ndarray, val: float) -> int:
     return lo
 
 
-@njit(cache=True, fastmath=True, parallel=True)
+@njit(cache=True, parallel=True)
 def _cone_crossmatch_counts(
     x1: np.ndarray,
     y1: np.ndarray,
@@ -100,26 +100,28 @@ def _cone_crossmatch_counts(
     return counts
 
 
-@njit(cache=True, fastmath=True, parallel=True)
+@njit(cache=True, parallel=True)
 def _cone_crossmatch_fill(
     x1: np.ndarray,
     y1: np.ndarray,
     z1: np.ndarray,
     dec1_deg: np.ndarray,
+    idx1_map: np.ndarray,
     x2: np.ndarray,
     y2: np.ndarray,
     z2: np.ndarray,
     dec2_sorted_deg: np.ndarray,
-    order2: np.ndarray,
+    idx2_sorted_map: np.ndarray,
     rad_deg: float,
     chord2_max: float,
+    zero_radius: bool,
     offsets: np.ndarray,
     out_idx1: np.ndarray,
     out_idx2: np.ndarray,
     out_sep_arcsec: np.ndarray,
 ) -> None:
     n1 = x1.shape[0]
-    rad_to_arcsec = 206264.80624709636
+    rad_to_arcsec = 648000.0 / math.pi
     for i in prange(n1):
         d1 = dec1_deg[i]
         lo = _lower_bound(dec2_sorted_deg, d1 - rad_deg)
@@ -127,24 +129,34 @@ def _cone_crossmatch_fill(
         xi = x1[i]
         yi = y1[i]
         zi = z1[i]
+        orig_i1 = idx1_map[i]
         pos = offsets[i]
         for j in range(lo, hi):
-            dx = xi - x2[j]
-            dy = yi - y2[j]
-            dz = zi - z2[j]
+            xj = x2[j]
+            yj = y2[j]
+            zj = z2[j]
+            dx = xi - xj
+            dy = yi - yj
+            dz = zi - zj
             ch2 = dx * dx + dy * dy + dz * dz
             if ch2 <= chord2_max:
-                half_ch = 0.5 * math.sqrt(ch2)
-                if half_ch > 1.0:
-                    half_ch = 1.0
-                sep_rad = 2.0 * math.asin(half_ch)
-                out_idx1[pos] = i
-                out_idx2[pos] = order2[j]
-                out_sep_arcsec[pos] = sep_rad * rad_to_arcsec
+                if zero_radius:
+                    sep_arcsec = 0.0
+                else:
+                    # Exact atan2(||u x v||, u . v) preserves full precision at both 0 and 180 deg
+                    cx = yi * zj - zi * yj
+                    cy = zi * xj - xi * zj
+                    cz = xi * yj - yi * xj
+                    cross_norm = math.sqrt(cx * cx + cy * cy + cz * cz)
+                    dot = xi * xj + yi * yj + zi * zj
+                    sep_arcsec = math.atan2(cross_norm, dot) * rad_to_arcsec
+                out_idx1[pos] = orig_i1
+                out_idx2[pos] = idx2_sorted_map[j]
+                out_sep_arcsec[pos] = sep_arcsec
                 pos += 1
 
 
-@njit(cache=True, fastmath=True, parallel=True)
+@njit(cache=True, parallel=True)
 def _radec_to_unit_xyz(
     ra_deg: np.ndarray,
     dec_deg: np.ndarray,
@@ -155,12 +167,25 @@ def _radec_to_unit_xyz(
     z = np.empty(n, dtype=np.float64)
     deg2rad = math.pi / 180.0
     for i in prange(n):
-        ra = ra_deg[i] * deg2rad
-        dec = dec_deg[i] * deg2rad
-        cd = math.cos(dec)
-        x[i] = cd * math.cos(ra)
-        y[i] = cd * math.sin(ra)
-        z[i] = math.sin(dec)
+        d_deg = dec_deg[i]
+        if d_deg == 90.0:
+            x[i] = 0.0
+            y[i] = 0.0
+            z[i] = 1.0
+        elif d_deg == -90.0:
+            x[i] = 0.0
+            y[i] = 0.0
+            z[i] = -1.0
+        else:
+            r_deg = ra_deg[i] % 360.0
+            if r_deg == 360.0:
+                r_deg = 0.0
+            ra = r_deg * deg2rad
+            dec = d_deg * deg2rad
+            cd = math.cos(dec)
+            x[i] = cd * math.cos(ra)
+            y[i] = cd * math.sin(ra)
+            z[i] = math.sin(dec)
     return x, y, z
 
 
@@ -174,8 +199,9 @@ def cone_crossmatch(
     """Spherical cone cross-match between two coordinate catalogs.
 
     Uses a Numba-parallelized sorted-declination binary-search sweep with
-    exact 3D unit-sphere chord geometry (free of RA=0/360 and polar wrapping
-    artifacts).
+    exact 3D unit-sphere chord geometry (free of RA=0/360, polar, and antipodal
+    artifacts). Non-finite (``NaN``/``Inf``) entries are skipped while
+    preserving original catalog indices.
 
     Returns
     -------
@@ -183,35 +209,63 @@ def cone_crossmatch(
         Matched zero-based indices into catalogs 1 and 2, and exact angular
         separations in arcseconds.
     """
-    ra1_a = np.ascontiguousarray(ra1, dtype=np.float64)
-    dec1_a = np.ascontiguousarray(dec1, dtype=np.float64)
-    ra2_a = np.ascontiguousarray(ra2, dtype=np.float64)
-    dec2_a = np.ascontiguousarray(dec2, dtype=np.float64)
+    ra1_a = np.asarray(ra1, dtype=np.float64)
+    dec1_a = np.asarray(dec1, dtype=np.float64)
+    ra2_a = np.asarray(ra2, dtype=np.float64)
+    dec2_a = np.asarray(dec2, dtype=np.float64)
+    if ra1_a.ndim != 1 or dec1_a.ndim != 1 or ra2_a.ndim != 1 or dec2_a.ndim != 1:
+        raise ValueError("RA and Dec inputs must be 1D arrays.")
     if ra1_a.shape != dec1_a.shape or ra2_a.shape != dec2_a.shape:
         raise ValueError("RA and Dec arrays must have matching shapes.")
-    if radius_arcsec < 0.0:
-        raise ValueError("radius_arcsec must be non-negative.")
-    if ra1_a.size == 0 or ra2_a.size == 0:
+    if isinstance(radius_arcsec, bool):
+        raise ValueError("radius_arcsec must be numeric, not bool.")
+    rad_arcsec = float(radius_arcsec)
+    if not math.isfinite(rad_arcsec) or rad_arcsec < 0.0:
+        raise ValueError(f"radius_arcsec must be finite and non-negative, got {radius_arcsec}")
+
+    ok1 = np.isfinite(ra1_a) & np.isfinite(dec1_a)
+    ok2 = np.isfinite(ra2_a) & np.isfinite(dec2_a)
+    if np.any(np.abs(dec1_a[ok1]) > 90.0) or np.any(np.abs(dec2_a[ok2]) > 90.0):
+        raise ValueError("Declinations must lie within [-90, 90] degrees.")
+
+    idx1_map = np.flatnonzero(ok1).astype(np.int64)
+    idx2_map = np.flatnonzero(ok2).astype(np.int64)
+    if idx1_map.size == 0 or idx2_map.size == 0:
         return (
             np.empty(0, dtype=np.int64),
             np.empty(0, dtype=np.int64),
             np.empty(0, dtype=np.float64),
         )
 
-    order2 = np.argsort(dec2_a, kind="mergesort").astype(np.int64)
-    ra2_s = np.ascontiguousarray(ra2_a[order2], dtype=np.float64)
-    dec2_s = np.ascontiguousarray(dec2_a[order2], dtype=np.float64)
+    ra1_v = np.ascontiguousarray(ra1_a[idx1_map], dtype=np.float64)
+    dec1_v = np.ascontiguousarray(dec1_a[idx1_map], dtype=np.float64)
+    ra2_v = ra2_a[idx2_map]
+    dec2_v = dec2_a[idx2_map]
 
-    x1, y1, z1 = _radec_to_unit_xyz(ra1_a, dec1_a)
+    order2 = np.argsort(dec2_v, kind="mergesort").astype(np.int64)
+    ra2_s = np.ascontiguousarray(ra2_v[order2], dtype=np.float64)
+    dec2_s = np.ascontiguousarray(dec2_v[order2], dtype=np.float64)
+    idx2_sorted_map = np.ascontiguousarray(idx2_map[order2], dtype=np.int64)
+
+    x1, y1, z1 = _radec_to_unit_xyz(ra1_v, dec1_v)
     x2, y2, z2 = _radec_to_unit_xyz(ra2_s, dec2_s)
 
-    rad_deg = float(radius_arcsec) / 3600.0
-    rad_rad = math.radians(rad_deg)
-    half_chord = math.sin(0.5 * rad_rad)
-    chord2_max = 4.0 * half_chord * half_chord
+    rad_deg = rad_arcsec / 3600.0
+    zero_radius = rad_arcsec == 0.0
+    if rad_deg >= 180.0:
+        chord2_max = 5.0
+        dec_pad = 360.0
+    elif zero_radius:
+        chord2_max = 1e-28
+        dec_pad = 1e-12
+    else:
+        rad_rad = math.radians(rad_deg)
+        half_chord = math.sin(0.5 * rad_rad)
+        chord2_max = 4.0 * half_chord * half_chord
+        dec_pad = rad_deg + 1e-12
 
     counts = _cone_crossmatch_counts(
-        x1, y1, z1, dec1_a, x2, y2, z2, dec2_s, rad_deg + 1e-12, chord2_max
+        x1, y1, z1, dec1_v, x2, y2, z2, dec2_s, dec_pad, chord2_max
     )
     offsets = np.empty(counts.shape[0] + 1, dtype=np.int64)
     offsets[0] = 0
@@ -223,9 +277,9 @@ def cone_crossmatch(
     out_sep = np.empty(total, dtype=np.float64)
     if total > 0:
         _cone_crossmatch_fill(
-            x1, y1, z1, dec1_a,
-            x2, y2, z2, dec2_s, order2,
-            rad_deg + 1e-12, chord2_max, offsets,
+            x1, y1, z1, dec1_v, idx1_map,
+            x2, y2, z2, dec2_s, idx2_sorted_map,
+            dec_pad, chord2_max, zero_radius, offsets,
             out_idx1, out_idx2, out_sep,
         )
     return out_idx1, out_idx2, out_sep
@@ -375,33 +429,61 @@ def asymmetric_dip_scan(
     *,
     min_snr: float = 5.0,
     max_candidates: int = 20,
+    is_magnitude: bool = False,
 ) -> dict[str, Any]:
     """Multi-scale Numba rolling dip and exocomet asymmetry scanner.
+
+    Parameters
+    ----------
+    time, flux : 1D array-like
+        Observation timestamps (days) and flux (or magnitude if
+        ``is_magnitude=True``).
+    widths_days : Sequence[float]
+        Non-empty sequence of strictly positive window widths in days.
+    min_snr : float
+        Minimum dip SNR to report in ``candidates``.
+    max_candidates : int
+        Maximum number of non-overlapping candidate dips returned.
+    is_magnitude : bool
+        Set ``True`` when passing magnitudes (fainter = larger value) so dips
+        are detected as fading events rather than brightenings.
 
     Returns
     -------
     dict
-        Contains ``time``, ``snr_matrix``, ``depth_matrix``, ``skew_matrix``,
-        ``max_snr``, ``sigma``, and ``candidates`` (non-overlapping events
-        sorted by peak SNR descending, each reporting ``t_peak``, ``t_min``,
-        ``snr``, ``depth``, ``width_days``, and ``asymmetry_skew`` in
-        ``[-1, +1]``, where positive values indicate sharp ingress + slow
-        egress tail).
+        Contains ``time``, ``widths_days``, ``snr_matrix``, ``depth_matrix``,
+        ``skew_matrix``, ``max_snr`` (1D array of peak SNR across widths at
+        each timestamp), ``sigma``, and ``candidates`` (non-overlapping events
+        sorted by peak SNR descending, each reporting ``t_peak``, ``t_center``
+        [alias of ``t_peak``], ``t_min``, ``snr``, ``depth``, ``peak_depth``,
+        ``width_days``, ``asymmetry_skew`` in ``[-1, +1]``, where positive
+        values indicate sharp ingress + slow egress tail, and ``index``).
     """
     t = np.asarray(time, dtype=np.float64)
     f = np.asarray(flux, dtype=np.float64)
-    if t.shape != f.shape:
-        raise ValueError("time and flux must have the same shape.")
+    if t.ndim != 1 or f.ndim != 1 or t.shape != f.shape:
+        raise ValueError("time and flux must be 1D arrays with the same shape.")
+
+    w_arr = np.asarray(widths_days, dtype=np.float64)
+    if w_arr.ndim != 1 or w_arr.size == 0 or not np.all(np.isfinite(w_arr)) or np.any(w_arr <= 0.0):
+        raise ValueError("widths_days must be a non-empty 1D sequence of positive finite values.")
+    w_arr = np.ascontiguousarray(w_arr, dtype=np.float64)
+
+    if not math.isfinite(float(min_snr)):
+        raise ValueError(f"min_snr must be finite, got {min_snr}")
+    if int(max_candidates) < 0:
+        raise ValueError(f"max_candidates must be non-negative, got {max_candidates}")
+
     ok = np.isfinite(t) & np.isfinite(f)
     t = t[ok]
     f = f[ok]
     if t.size < 10:
         return {
             "time": t,
-            "widths_days": np.asarray(widths_days, dtype=np.float64),
-            "snr_matrix": np.zeros((len(widths_days), t.size), dtype=np.float64),
-            "depth_matrix": np.zeros((len(widths_days), t.size), dtype=np.float64),
-            "skew_matrix": np.zeros((len(widths_days), t.size), dtype=np.float64),
+            "widths_days": w_arr,
+            "snr_matrix": np.zeros((w_arr.size, t.size), dtype=np.float64),
+            "depth_matrix": np.zeros((w_arr.size, t.size), dtype=np.float64),
+            "skew_matrix": np.zeros((w_arr.size, t.size), dtype=np.float64),
             "max_snr": np.zeros(t.size, dtype=np.float64),
             "sigma": np.nan,
             "candidates": [],
@@ -410,38 +492,52 @@ def asymmetric_dip_scan(
     order = np.argsort(t, kind="mergesort")
     t = np.ascontiguousarray(t[order], dtype=np.float64)
     f = np.ascontiguousarray(f[order], dtype=np.float64)
-    w_arr = np.ascontiguousarray(widths_days, dtype=np.float64)
 
-    med = float(np.median(f))
-    mad_glob = 1.4826 * float(np.median(np.abs(f - med)))
-    mad_diff = 1.4826 * float(np.median(np.abs(np.diff(f)))) / math.sqrt(2.0)
+    # Degenerate zero-baseline input (all timestamps identical): no temporal dip structure
+    if float(t[-1] - t[0]) <= 0.0:
+        return {
+            "time": t,
+            "widths_days": w_arr,
+            "snr_matrix": np.zeros((w_arr.size, t.size), dtype=np.float64),
+            "depth_matrix": np.zeros((w_arr.size, t.size), dtype=np.float64),
+            "skew_matrix": np.zeros((w_arr.size, t.size), dtype=np.float64),
+            "max_snr": np.zeros(t.size, dtype=np.float64),
+            "sigma": np.nan,
+            "candidates": [],
+        }
+
+    work_f = np.ascontiguousarray(-f if is_magnitude else f, dtype=np.float64)
+    med = float(np.median(work_f))
+    mad_glob = 1.4826 * float(np.median(np.abs(work_f - med)))
+    mad_diff = 1.4826 * float(np.median(np.abs(np.diff(work_f)))) / math.sqrt(2.0)
     sigma = max(min(mad_glob, mad_diff) if mad_diff > 0 else mad_glob, 1e-12)
 
-    snr_mat, depth_mat, skew_mat = _asymmetric_dip_scan_core(t, f, w_arr, sigma, med)
+    snr_mat, depth_mat, skew_mat = _asymmetric_dip_scan_core(t, work_f, w_arr, sigma, med)
     best_wi = np.argmax(snr_mat, axis=0)
     max_snr = snr_mat[best_wi, np.arange(t.size)]
 
     # Greedy non-overlapping peak extraction
     candidates: list[dict[str, float | int]] = []
     work_snr = max_snr.copy()
-    for _ in range(max_candidates):
+    for _ in range(int(max_candidates)):
         idx = int(np.argmax(work_snr))
         peak_snr = float(work_snr[idx])
-        if peak_snr < min_snr:
+        if peak_snr < float(min_snr):
             break
         wi = int(best_wi[idx])
         w = float(w_arr[wi])
         t_c = float(t[idx])
         in_win = (t >= t_c - 0.75 * w) & (t <= t_c + 0.75 * w)
         in_indices = np.where(in_win)[0]
-        pk_local = int(in_indices[int(np.argmin(f[in_indices]))]) if in_indices.size > 0 else idx
+        pk_local = int(in_indices[int(np.argmin(work_f[in_indices]))]) if in_indices.size > 0 else idx
         candidates.append(
             {
+                "t_peak": t_c,
                 "t_center": t_c,
                 "t_min": float(t[pk_local]),
                 "snr": peak_snr,
                 "depth": float(depth_mat[wi, idx]),
-                "peak_depth": float(med - f[pk_local]),
+                "peak_depth": float(med - work_f[pk_local]),
                 "width_days": w,
                 "asymmetry_skew": float(skew_mat[wi, idx]),
                 "index": idx,
@@ -530,21 +626,34 @@ def fast_lomb_scargle(
 
     Matches ``astropy.timeseries.LombScargle(time, flux, err, fit_mean=True,
     normalization="standard").power(freqs)`` to floating-point precision.
+    Non-finite frequencies return ``NaN``.
     """
     t = np.asarray(time, dtype=np.float64)
     y = np.asarray(flux, dtype=np.float64)
-    f = np.ascontiguousarray(freqs, dtype=np.float64)
+    f = np.asarray(freqs, dtype=np.float64)
+    if t.ndim != 1 or y.ndim != 1 or t.shape != y.shape:
+        raise ValueError("time and flux must be 1D arrays with the same shape.")
+    if f.ndim != 1:
+        raise ValueError("freqs must be a 1D array.")
     if err is None:
         e = np.ones_like(t, dtype=np.float64)
     else:
         e = np.asarray(err, dtype=np.float64)
+        if e.ndim != 1 or e.shape != t.shape:
+            raise ValueError("err must be a 1D array matching time and flux.")
+
+    finite_f = np.isfinite(f)
+    out = np.full(f.shape[0], np.nan, dtype=np.float64)
+    if f.size == 0:
+        return out
 
     ok = np.isfinite(t) & np.isfinite(y) & np.isfinite(e) & (e > 0.0)
     t = np.ascontiguousarray(t[ok] - np.min(t[ok]), dtype=np.float64) if np.any(ok) else np.empty(0)
     y = y[ok]
     e = e[ok]
-    if t.size < 3 or f.size == 0:
-        return np.zeros(f.shape[0], dtype=np.float64)
+    if t.size < 3:
+        out[finite_f] = 0.0
+        return out
 
     w = 1.0 / (e * e)
     w_norm = np.ascontiguousarray(w / np.sum(w), dtype=np.float64)
@@ -552,9 +661,16 @@ def fast_lomb_scargle(
     y_c = np.ascontiguousarray(y - y_mean, dtype=np.float64)
     yy = float(np.sum(w_norm * y_c * y_c))
     if yy <= 0.0:
-        return np.zeros(f.shape[0], dtype=np.float64)
+        out[finite_f] = 0.0
+        return out
 
-    return _lomb_scargle_kernel(t, y_c, w_norm, yy, f)
+    if np.all(finite_f):
+        return _lomb_scargle_kernel(t, y_c, w_norm, yy, np.ascontiguousarray(f, dtype=np.float64))
+
+    if np.any(finite_f):
+        f_valid = np.ascontiguousarray(f[finite_f], dtype=np.float64)
+        out[finite_f] = _lomb_scargle_kernel(t, y_c, w_norm, yy, f_valid)
+    return out
 
 
 # ===========================================================================
@@ -646,12 +762,17 @@ def _fit_single_pspl_numba(
     best_t0 = t0_grid[0]
     best_tE = tE_grid[0]
     best_u0 = u0_grid[0]
-    best_fs = f_flat
-    best_fb = 0.0
+    # Flat-baseline null model has F_s = 0, F_b = f_flat (reconstructs constant flux cleanly)
+    best_fs = 0.0
+    best_fb = f_flat
 
     nt0 = t0_grid.shape[0]
     ntE = tE_grid.shape[0]
     nu0 = u0_grid.shape[0]
+
+    # Exact constant light curve: no PSPL event can improve on chi2_flat == 0
+    if chi2_flat <= 1e-18:
+        return best_t0, best_tE, best_u0, best_fs, best_fb, best_chi2, chi2_flat
 
     for i0 in range(nt0):
         t0 = t0_grid[i0]
@@ -764,14 +885,23 @@ def batch_pspl_fit(
     ``(F_s, F_b)`` in exact closed form at every ``(t0, tE, u0)`` point and
     polishes the optimum with coordinate refinement.
     """
-    t0_g = np.ascontiguousarray(t0_grid, dtype=np.float64)
-    tE_g = np.ascontiguousarray(tE_grid, dtype=np.float64)
+    t0_g = np.asarray(t0_grid, dtype=np.float64)
+    tE_g = np.asarray(tE_grid, dtype=np.float64)
     if u0_grid is None:
-        u0_g = np.ascontiguousarray(
-            np.array([0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0, 1.5], dtype=np.float64)
-        )
+        u0_g = np.array([0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0, 1.5], dtype=np.float64)
     else:
-        u0_g = np.ascontiguousarray(u0_grid, dtype=np.float64)
+        u0_g = np.asarray(u0_grid, dtype=np.float64)
+
+    if t0_g.ndim != 1 or t0_g.size == 0 or not np.all(np.isfinite(t0_g)):
+        raise ValueError("t0_grid must be a non-empty 1D sequence of finite values.")
+    if tE_g.ndim != 1 or tE_g.size == 0 or not np.all(np.isfinite(tE_g)) or np.any(tE_g <= 0.0):
+        raise ValueError("tE_grid must be a non-empty 1D sequence of strictly positive finite values.")
+    if u0_g.ndim != 1 or u0_g.size == 0 or not np.all(np.isfinite(u0_g)) or np.any(u0_g <= 0.0):
+        raise ValueError("u0_grid must be a non-empty 1D sequence of strictly positive finite values.")
+
+    t0_g = np.ascontiguousarray(t0_g, dtype=np.float64)
+    tE_g = np.ascontiguousarray(tE_g, dtype=np.float64)
+    u0_g = np.ascontiguousarray(u0_g, dtype=np.float64)
 
     # Detect single 1D curve vs batch
     is_single = isinstance(times, np.ndarray) and times.ndim == 1
@@ -793,6 +923,9 @@ def batch_pspl_fit(
         curves_m = [np.asarray(a, dtype=np.float64) for a in mags]
         curves_e = [np.asarray(a, dtype=np.float64) for a in errs]
 
+    if len(curves_t) != len(curves_m) or len(curves_t) != len(curves_e):
+        raise ValueError("times, mags, and errs must contain the same number of light curves.")
+
     n_curves = len(curves_t)
     cleaned_t: list[np.ndarray] = []
     cleaned_f: list[np.ndarray] = []
@@ -805,6 +938,11 @@ def batch_pspl_fit(
         tk = curves_t[k]
         mk = curves_m[k]
         ek = curves_e[k]
+        if tk.ndim != 1 or mk.ndim != 1 or ek.ndim != 1 or not (tk.shape == mk.shape == ek.shape):
+            raise ValueError(
+                f"Light curve {k} arrays must be 1D with matching lengths "
+                f"(got {tk.shape}, {mk.shape}, {ek.shape})."
+            )
         ok = np.isfinite(tk) & np.isfinite(mk) & np.isfinite(ek) & (ek > 0.0)
         tk, mk, ek = tk[ok], mk[ok], ek[ok]
         if tk.size == 0:
@@ -815,9 +953,14 @@ def batch_pspl_fit(
             continue
         m_ref = float(np.median(mk))
         m_refs[k] = m_ref
-        fk = np.power(10.0, -0.4 * (mk - m_ref))
-        sig_f = np.maximum(ln10_04 * fk * ek, 1e-6)
-        wk = 1.0 / (sig_f * sig_f)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            fk = np.power(10.0, -0.4 * (mk - m_ref))
+            sig_f = np.maximum(ln10_04 * fk * ek, 1e-6)
+            wk = 1.0 / (sig_f * sig_f)
+        if not (np.all(np.isfinite(fk)) and np.all(np.isfinite(wk)) and np.all(wk > 0.0)):
+            raise ValueError(
+                f"Light curve {k} magnitude excursion overflows float64 flux/weight conversion."
+            )
         cleaned_t.append(tk)
         cleaned_f.append(fk)
         cleaned_w.append(wk)
@@ -882,7 +1025,20 @@ def batch_pspl_fit(
 # ===========================================================================
 
 
-@njit(cache=True, fastmath=True)
+def _validate_mw_params(params: tuple[float, ...]) -> tuple[float, ...]:
+    if len(params) != 7:
+        raise ValueError(f"Milky Way potential params must have 7 elements, got {len(params)}.")
+    vals = tuple(float(v) for v in params)
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError("Milky Way potential params must all be finite.")
+    if vals[0] < 0.0 or vals[2] < 0.0 or vals[5] < 0.0:
+        raise ValueError("Milky Way potential masses must be non-negative.")
+    if vals[1] <= 0.0 or vals[3] <= 0.0 or vals[4] <= 0.0 or vals[6] <= 0.0:
+        raise ValueError("Milky Way potential scale radii must be strictly positive.")
+    return vals
+
+
+@njit(cache=True)
 def _mw_acc_and_phi(
     x: float,
     y: float,
@@ -915,11 +1071,19 @@ def _mw_acc_and_phi(
     fac_d_xy = -G * m_dsk / (D2 * D)
     fac_d_z = fac_d_xy * (B / zb)
 
-    # 3. Spherical NFW halo
+    # 3. Spherical NFW halo (use exact Taylor series for u < 1e-4 to avoid cancellation)
     u_h = r / r_hal
-    ln_term = math.log1p(u_h)
-    phi_h = -G * m_hal * ln_term / r
-    dphi_dr_h = G * m_hal * (ln_term / (r2 + 1e-24) - 1.0 / (r * (r + r_hal)))
+    if u_h < 1e-4:
+        phi_h = -(G * m_hal / r_hal) * (
+            1.0 - 0.5 * u_h + (u_h * u_h) / 3.0 - 0.25 * u_h * u_h * u_h + 0.2 * u_h * u_h * u_h * u_h
+        )
+        dphi_dr_h = (G * m_hal / (r_hal * r_hal)) * (
+            0.5 - (2.0 / 3.0) * u_h + 0.75 * u_h * u_h - 0.8 * u_h * u_h * u_h + (5.0 / 6.0) * u_h * u_h * u_h * u_h
+        )
+    else:
+        ln_term = math.log1p(u_h)
+        phi_h = -G * m_hal * ln_term / r
+        dphi_dr_h = G * m_hal * (ln_term / (r2 + 1e-24) - 1.0 / (r * (r + r_hal)))
     fac_h = -dphi_dr_h / r
 
     phi = phi_b + phi_d + phi_h
@@ -934,9 +1098,12 @@ def mw_potential_and_acc(
 ) -> tuple[float, np.ndarray]:
     """Evaluate Milky Way potential [km^2/s^2] and acceleration [km^2/s^2/kpc]."""
     p = np.asarray(pos_kpc, dtype=np.float64)
+    if p.shape != (3,) or not np.all(np.isfinite(p)):
+        raise ValueError("pos_kpc must be a finite 3-element vector.")
+    par = _validate_mw_params(params)
     phi, ax, ay, az = _mw_acc_and_phi(
         float(p[0]), float(p[1]), float(p[2]),
-        params[0], params[1], params[2], params[3], params[4], params[5], params[6],
+        par[0], par[1], par[2], par[3], par[4], par[5], par[6],
     )
     return float(phi), np.array([ax, ay, az], dtype=np.float64)
 
@@ -947,25 +1114,32 @@ def mw_energy_and_lz(
     params: tuple[float, ...] = DEFAULT_MW_PARAMS,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute specific total energy E [km^2/s^2] and z-angular momentum Lz [kpc km/s]."""
-    pos = np.atleast_2d(np.asarray(pos_kpc, dtype=np.float64))
-    vel = np.atleast_2d(np.asarray(vel_kms, dtype=np.float64))
+    par = _validate_mw_params(params)
+    pos_in = np.asarray(pos_kpc, dtype=np.float64)
+    vel_in = np.asarray(vel_kms, dtype=np.float64)
+    if pos_in.shape != vel_in.shape or pos_in.ndim not in (1, 2) or pos_in.shape[-1] != 3:
+        raise ValueError("pos_kpc and vel_kms must have matching shape (3,) or (N, 3).")
+    if not (np.all(np.isfinite(pos_in)) and np.all(np.isfinite(vel_in))):
+        raise ValueError("pos_kpc and vel_kms must contain finite values.")
+    pos = np.atleast_2d(pos_in)
+    vel = np.atleast_2d(vel_in)
     n = pos.shape[0]
     energy = np.empty(n, dtype=np.float64)
     lz = np.empty(n, dtype=np.float64)
     for i in range(n):
         phi, _, _, _ = _mw_acc_and_phi(
             pos[i, 0], pos[i, 1], pos[i, 2],
-            params[0], params[1], params[2], params[3], params[4], params[5], params[6],
+            par[0], par[1], par[2], par[3], par[4], par[5], par[6],
         )
         v2 = vel[i, 0] ** 2 + vel[i, 1] ** 2 + vel[i, 2] ** 2
         energy[i] = 0.5 * v2 + phi
         lz[i] = pos[i, 0] * vel[i, 1] - pos[i, 1] * vel[i, 0]
-    if np.ndim(pos_kpc) == 1:
+    if pos_in.ndim == 1:
         return float(energy[0]), float(lz[0])  # type: ignore[return-value]
     return energy, lz
 
 
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def _rk4_step_mw(
     x: float, y: float, z: float,
     vx: float, vy: float, vz: float,
@@ -1015,7 +1189,7 @@ def _rk4_step_mw(
     )
 
 
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def _integrate_mw_orbit_single(
     x0: np.ndarray,
     v0: np.ndarray,
@@ -1078,48 +1252,63 @@ def integrate_mw_orbit_3d(
     v0_a = np.ascontiguousarray(v0, dtype=np.float64)
     if x0_a.shape != (3,) or v0_a.shape != (3,):
         raise ValueError("x0 and v0 must be 3-element vectors.")
-    if n_steps < 1:
+    if not (np.all(np.isfinite(x0_a)) and np.all(np.isfinite(v0_a))):
+        raise ValueError("x0 and v0 must contain finite values.")
+    dt_f = float(dt_myr)
+    if not math.isfinite(dt_f):
+        raise ValueError(f"dt_myr must be finite, got {dt_myr}")
+    if int(n_steps) < 1:
         raise ValueError("n_steps must be >= 1.")
+    par = _validate_mw_params(params)
     return _integrate_mw_orbit_single(
-        x0_a, v0_a, float(dt_myr), int(n_steps),
-        params[0], params[1], params[2], params[3], params[4], params[5], params[6],
+        x0_a, v0_a, dt_f, int(n_steps),
+        par[0], par[1], par[2], par[3], par[4], par[5], par[6],
     )
 
 
-@njit(cache=True, fastmath=True, parallel=True)
+@njit(cache=True, parallel=True)
 def _mc_encounter_null_kernel(
     ref_pos: np.ndarray,
     x2_0: np.ndarray,
     v2_samples: np.ndarray,
     dt_myr: float,
     n_steps: int,
+    start_step: int,
     m_bul: float, a_bul: float,
     m_dsk: float, a_dsk: float, b_dsk: float,
     m_hal: float, r_hal: float,
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray]:
     """Integrate n_mc velocity-scrambled orbits and record min 3D distance to ref_pos."""
     n_mc = v2_samples.shape[0]
     d_mins = np.empty(n_mc, dtype=np.float64)
+    step_mins = np.empty(n_mc, dtype=np.int64)
     for k in prange(n_mc):
         x, y, z = x2_0[0], x2_0[1], x2_0[2]
         vx, vy, vz = v2_samples[k, 0], v2_samples[k, 1], v2_samples[k, 2]
-        dx = x - ref_pos[0, 0]
-        dy = y - ref_pos[0, 1]
-        dz = z - ref_pos[0, 2]
-        best_d2 = dx * dx + dy * dy + dz * dz
+        best_d2 = 1e308
+        best_s = start_step
+        if start_step == 0:
+            dx = x - ref_pos[0, 0]
+            dy = y - ref_pos[0, 1]
+            dz = z - ref_pos[0, 2]
+            best_d2 = dx * dx + dy * dy + dz * dz
+            best_s = 0
         for s in range(1, n_steps + 1):
             x, y, z, vx, vy, vz = _rk4_step_mw(
                 x, y, z, vx, vy, vz, dt_myr,
                 m_bul, a_bul, m_dsk, a_dsk, b_dsk, m_hal, r_hal,
             )
-            dx = x - ref_pos[s, 0]
-            dy = y - ref_pos[s, 1]
-            dz = z - ref_pos[s, 2]
-            d2 = dx * dx + dy * dy + dz * dz
-            if d2 < best_d2:
-                best_d2 = d2
+            if s >= start_step:
+                dx = x - ref_pos[s, 0]
+                dy = y - ref_pos[s, 1]
+                dz = z - ref_pos[s, 2]
+                d2 = dx * dx + dy * dy + dz * dz
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_s = s
         d_mins[k] = math.sqrt(best_d2)
-    return d_mins
+        step_mins[k] = best_s
+    return d_mins, step_mins
 
 
 def mc_encounter_pvalue(
@@ -1131,70 +1320,136 @@ def mc_encounter_pvalue(
     dt_myr: float = -0.1,
     n_steps: int = 1000,
     n_mc: int = 2000,
+    t_min_myr: float = 0.0,
     velocity_pool: np.ndarray | None = None,
     seed: int = 42,
     params: tuple[float, ...] = DEFAULT_MW_PARAMS,
 ) -> dict[str, Any]:
     """Fast parallel Monte Carlo velocity-scrambled closest-approach null test.
 
-    Integrates both objects backward in the 3D Milky Way potential to measure
-    the observed closest approach ``d_min_obs_kpc``, then compares it against
-    ``n_mc`` velocity-scrambled null orbits integrated in parallel.
-    """
-    dt_back = -abs(float(dt_myr))
-    t1, pos1, _ = integrate_mw_orbit_3d(x1, v1, dt_myr=dt_back, n_steps=n_steps, params=params)
-    _, pos2, _ = integrate_mw_orbit_3d(x2, v2, dt_myr=dt_back, n_steps=n_steps, params=params)
+    Integrates both objects backward in the 3D Milky Way potential using exact
+    IEEE-754 RK4 arithmetic to measure the observed closest approach
+    ``d_min_obs_kpc``, then compares it against ``n_mc`` velocity-scrambled
+    null orbits integrated in parallel with the identical kernel.
 
-    diffs = pos1 - pos2
-    dists = np.linalg.norm(diffs, axis=1)
-    idx_min = int(np.argmin(dists))
-    d_min_obs = float(dists[idx_min])
+    Note on ``t_min_myr``: When ``t_min_myr == 0.0`` (default), all null orbits
+    start at the same present-day position ``x2`` and therefore share an upper
+    bound ``d_min <= ||x1 - x2||`` at ``t = 0``. Set ``t_min_myr > 0.0`` (for
+    example ``0.5`` Myr) to exclude the present-day boundary and test strictly
+    past encounters.
+    """
+    if isinstance(n_mc, bool) or int(n_mc) < 1:
+        raise ValueError(f"n_mc must be >= 1, got {n_mc}")
+    n_mc_i = int(n_mc)
+
+    dt_f = float(dt_myr)
+    if not math.isfinite(dt_f) or dt_f == 0.0:
+        raise ValueError(f"dt_myr must be finite and non-zero, got {dt_myr}")
+    dt_back = -abs(dt_f)
+
+    t_min_f = float(t_min_myr)
+    if not math.isfinite(t_min_f) or t_min_f < 0.0:
+        raise ValueError(f"t_min_myr must be finite and >= 0, got {t_min_myr}")
+
+    n_steps_i = int(n_steps)
+    if n_steps_i < 1:
+        raise ValueError(f"n_steps must be >= 1, got {n_steps}")
+    start_step = 0 if t_min_f == 0.0 else int(math.ceil(t_min_f / abs(dt_back)))
+    if start_step > n_steps_i:
+        raise ValueError(
+            f"t_min_myr={t_min_f} Myr exceeds integration span {n_steps_i * abs(dt_back):.3f} Myr."
+        )
+
+    par = _validate_mw_params(params)
+
+    x1_a = np.ascontiguousarray(x1, dtype=np.float64)
+    v1_a = np.ascontiguousarray(v1, dtype=np.float64)
+    x2_a = np.ascontiguousarray(x2, dtype=np.float64)
+    v2_a = np.ascontiguousarray(v2, dtype=np.float64)
+    for name, arr in (("x1", x1_a), ("v1", v1_a), ("x2", x2_a), ("v2", v2_a)):
+        if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+            raise ValueError(f"{name} must be a finite 3-element vector.")
+
+    if velocity_pool is not None:
+        pool = np.asarray(velocity_pool, dtype=np.float64)
+        if pool.ndim != 2 or pool.shape[1] != 3 or pool.shape[0] < 1:
+            raise ValueError("velocity_pool must be a non-empty array of shape (M, 3).")
+        if not np.all(np.isfinite(pool)):
+            raise ValueError("velocity_pool must contain finite values.")
+    else:
+        pool = None
+
+    t1, pos1, _ = _integrate_mw_orbit_single(
+        x1_a, v1_a, dt_back, n_steps_i,
+        par[0], par[1], par[2], par[3], par[4], par[5], par[6],
+    )
+
+    # Evaluate observed orbit through the identical distance kernel as null draws (zero ULP drift)
+    obs_d_arr, obs_step_arr = _mc_encounter_null_kernel(
+        pos1, x2_a, np.ascontiguousarray(v2_a[None, :], dtype=np.float64),
+        dt_back, n_steps_i, start_step,
+        par[0], par[1], par[2], par[3], par[4], par[5], par[6],
+    )
+    d_min_obs = float(obs_d_arr[0])
+    idx_min = int(obs_step_arr[0])
     t_min_obs = float(t1[idx_min])
 
     rng = np.random.default_rng(seed)
-    x2_a = np.ascontiguousarray(x2, dtype=np.float64)
-    v2_a = np.asarray(v2, dtype=np.float64)
-    if velocity_pool is not None:
-        pool = np.asarray(velocity_pool, dtype=np.float64)
-        if pool.ndim != 2 or pool.shape[1] != 3:
-            raise ValueError("velocity_pool must have shape (M, 3).")
-        pick = rng.integers(0, pool.shape[0], size=int(n_mc))
+    if pool is not None:
+        pick = rng.integers(0, pool.shape[0], size=n_mc_i)
         v2_samples = np.ascontiguousarray(pool[pick], dtype=np.float64)
     else:
         # Preserve Galactic co-rotation at x2 and isotropically scramble peculiar velocity v_pec
         R2 = float(math.hypot(x2_a[0], x2_a[1]))
         if R2 > 1e-6:
-            _, acc_r = mw_potential_and_acc(np.array([R2, 0.0, 0.0]), params=params)
+            _, acc_r = mw_potential_and_acc(np.array([R2, 0.0, 0.0]), params=par)
             v_circ = math.sqrt(max(0.0, -R2 * float(acc_r[0])))
             # Match prograde Astropy Galactocentric sense: at (-R0, 0, 0), v_circ points along +y
             # Detect rotation sign from star 1's Lz so both sign conventions stay consistent
-            lz1 = float(x1[0] * v1[1] - x1[1] * v1[0])
+            lz1 = float(x1_a[0] * v1_a[1] - x1_a[1] * v1_a[0])
             rot_sign = 1.0 if lz1 <= 0.0 else -1.0
             v_rot = np.array([rot_sign * v_circ * (x2_a[1] / R2), -rot_sign * v_circ * (x2_a[0] / R2), 0.0])
         else:
             v_rot = np.zeros(3, dtype=np.float64)
         v_pec = v2_a - v_rot
         pec_speed = float(np.linalg.norm(v_pec))
-        dirs = rng.normal(size=(int(n_mc), 3))
+        dirs = rng.normal(size=(n_mc_i, 3))
         norms = np.linalg.norm(dirs, axis=1, keepdims=True)
         v2_samples = np.ascontiguousarray(
             v_rot[None, :] + (dirs / np.maximum(norms, 1e-12)) * pec_speed,
             dtype=np.float64,
         )
 
-    null_d_mins = _mc_encounter_null_kernel(
-        pos1, x2_a, v2_samples, dt_back, int(n_steps),
-        params[0], params[1], params[2], params[3], params[4], params[5], params[6],
+    null_d_mins, _ = _mc_encounter_null_kernel(
+        pos1, x2_a, v2_samples, dt_back, n_steps_i, start_step,
+        par[0], par[1], par[2], par[3], par[4], par[5], par[6],
     )
     n_closer = int(np.sum(null_d_mins <= d_min_obs))
-    p_value = (1.0 + n_closer) / (1.0 + int(n_mc))
+    p_value = (1.0 + n_closer) / (1.0 + n_mc_i)
     return {
         "d_min_obs_kpc": d_min_obs,
         "t_min_obs_myr": t_min_obs,
         "p_value": float(p_value),
         "n_closer": n_closer,
-        "n_mc": int(n_mc),
+        "n_mc": n_mc_i,
+        "t_min_myr": t_min_f,
         "null_d_min_median_kpc": float(np.median(null_d_mins)),
         "null_d_min_p05_kpc": float(np.percentile(null_d_mins, 5.0)),
         "null_d_min_kpc": null_d_mins,
     }
+
+
+__all__ = [
+    "DEFAULT_MW_PARAMS",
+    "G_KPC_KMS2_MSUN",
+    "KMS_TO_KPC_PER_MYR",
+    "KPC_PER_MYR_TO_KMS",
+    "asymmetric_dip_scan",
+    "batch_pspl_fit",
+    "cone_crossmatch",
+    "fast_lomb_scargle",
+    "integrate_mw_orbit_3d",
+    "mc_encounter_pvalue",
+    "mw_energy_and_lz",
+    "mw_potential_and_acc",
+]

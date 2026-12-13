@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 
 from .kernels import cone_crossmatch
+from .schemas import validate_coordinates
 
 _RA_CANDIDATES = (
     "ra", "ra_deg", "raj2000", "ra_j2000", "target_ra", "mean_fiber_ra",
@@ -171,6 +172,11 @@ class SkyLake:
         declinations) followed by exact Haversine angular separation sorted by
         ``sep_arcsec ASC``.
         """
+        ra_f, dec_f = validate_coordinates(ra, dec, radius_arcsec)
+        rad_arcsec = float(radius_arcsec)
+        if limit is not None and (isinstance(limit, bool) or int(limit) < 1):
+            raise ValueError(f"limit must be >= 1, got {limit}")
+
         meta = self._introspect()
         if table not in meta:
             raise KeyError(f"Table '{table}' not found in {self.path}. Available: {sorted(meta)}")
@@ -192,20 +198,19 @@ class SkyLake:
         q_ra = _quote_ident(r_col)
         q_dec = _quote_ident(d_col)
 
-        rad_deg = float(radius_arcsec) / 3600.0
-        dec_lo = max(-90.0, float(dec) - rad_deg)
-        dec_hi = min(90.0, float(dec) + rad_deg)
+        rad_deg = rad_arcsec / 3600.0
+        dec_lo = max(-90.0, dec_f - rad_deg)
+        dec_hi = min(90.0, dec_f + rad_deg)
 
         # RA bounding predicate (skip RA clip near celestial poles)
-        if abs(dec) + rad_deg >= 89.0:
+        if abs(dec_f) + rad_deg >= 89.0:
             ra_pred = "TRUE"
         else:
-            cos_dec = max(math.cos(math.radians(min(abs(dec_lo), abs(dec_hi), abs(dec)))), 1e-4)
             # Conservative cos(dec) uses max(|dec_lo|, |dec_hi|) so box never shrinks
             cos_dec = max(math.cos(math.radians(max(abs(dec_lo), abs(dec_hi)))), 1e-4)
             dra = min(180.0, rad_deg / cos_dec)
-            ra_lo = (float(ra) - dra) % 360.0
-            ra_hi = (float(ra) + dra) % 360.0
+            ra_lo = (ra_f - dra) % 360.0
+            ra_hi = (ra_f + dra) % 360.0
             if dra >= 180.0:
                 ra_pred = "TRUE"
             elif ra_lo <= ra_hi:
@@ -215,9 +220,9 @@ class SkyLake:
 
         sep_expr = (
             f"DEGREES(2.0 * ASIN(LEAST(1.0, SQRT("
-            f"POWER(SIN(RADIANS({q_dec} - {float(dec):.9f}) * 0.5), 2) + "
-            f"COS(RADIANS({float(dec):.9f})) * COS(RADIANS({q_dec})) * "
-            f"POWER(SIN(RADIANS({q_ra} - {float(ra):.9f}) * 0.5), 2)"
+            f"POWER(SIN(RADIANS({q_dec} - {dec_f:.9f}) * 0.5), 2) + "
+            f"COS(RADIANS({dec_f:.9f})) * COS(RADIANS({q_dec})) * "
+            f"POWER(SIN(RADIANS({q_ra} - {ra_f:.9f}) * 0.5), 2)"
             f")))) * 3600.0"
         )
 
@@ -230,7 +235,7 @@ class SkyLake:
                   AND {ra_pred}
                   AND {q_ra} IS NOT NULL AND {q_dec} IS NOT NULL
             ) sub
-            WHERE sep_arcsec <= {float(radius_arcsec):.9f}
+            WHERE sep_arcsec <= {rad_arcsec:.9f}
             ORDER BY sep_arcsec ASC{limit_sql}
         """
         return self._con.execute(sql).df()
@@ -265,6 +270,7 @@ class SkyLake:
         """
         if ra_col not in df.columns or dec_col not in df.columns:
             raise ValueError(f"Input DataFrame must contain '{ra_col}' and '{dec_col}'.")
+        validate_coordinates(0.0, 0.0, radius_arcsec)
 
         meta = self._introspect()
         if tables is None:
@@ -388,3 +394,6 @@ class SkyLake:
         out["skylake_nearest_id"] = mid_arr
         out["skylake_nearest_sep_arcsec"] = sep_arr
         return out
+
+
+__all__ = ["SkyLake"]

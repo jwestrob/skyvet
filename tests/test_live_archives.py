@@ -11,15 +11,18 @@ from pathlib import Path
 import pytest
 
 from skyvet.archives import (
+    _irsa_tap_csv,
     fetch_cutout,
     fetch_desi_coadd,
     fetch_snad_ztf,
     fetch_tess_s3,
     gaia_tap_query,
     heasarc_tap_query,
+    list_tess_sectors,
+    resolve_desi_target,
 )
 from skyvet.schemas import build_cone_adql, build_id_adql
-from skyvet.vet import check_known_catalogs, verify_desi_exposures
+from skyvet.vet import check_known_catalogs, resolve_object_name, verify_desi_exposures
 
 
 @pytest.mark.live
@@ -64,7 +67,8 @@ def test_live_heasarc_erass1main(tmp_path: Path) -> None:
 def test_live_snad_ztf_and_cutout(tmp_path: Path) -> None:
     df_ztf = fetch_snad_ztf(286.197334, -7.128334, radius_arcsec=2.5, cache_dir=tmp_path)
     assert len(df_ztf) > 50
-    assert (df_ztf["catflags"] == 0).all()
+    assert df_ztf.attrs.get("snad_catflags_server_filtered") is True
+    assert df_ztf["catflags"].isna().all() or (df_ztf["catflags"].dropna() == 0).all()
 
     jpg = fetch_cutout(49.42222, -5.46855, survey="ls-dr10", size_px=80, cache_dir=tmp_path)
     assert len(jpg) > 1000
@@ -116,3 +120,62 @@ def test_live_stpubdata_tess_s3(tmp_path: Path) -> None:
     assert lc_path.exists()
     assert lc_path.name.endswith("_lc.fits")
     assert lc_path.stat().st_size > 100_000
+
+    # Offline cache hit with string TIC prefix
+    lc_path2 = fetch_tess_s3("TIC 25155310", 1, product="lc", pipeline="spoc", cache_dir=tmp_path)
+    assert lc_path2 == lc_path
+
+    # Live MAST sector discovery
+    sectors = list_tess_sectors("TIC 100100827", pipeline="spoc", cache_dir=tmp_path)
+    assert 2 in sectors and len(sectors) >= 5
+
+
+@pytest.mark.live
+def test_live_v020_crowded_simbad_irsa_haversine_and_resolvers(tmp_path: Path) -> None:
+    # 1. Crowded Galactic Center: SIMBAD ORDER BY DISTANCE must return Sgr A* (< 2")
+    rep_gc = check_known_catalogs(266.416837, -29.007811, radius_arcsec=15.0, check_literature=False)
+    sim_hits = [h for h in rep_gc.hits if h.service == "SIMBAD"]
+    assert len(sim_hits) > 0
+    assert sim_hits[0].sep_arcsec is not None and sim_hits[0].sep_arcsec < 2.0
+
+    # 2. 22" north of M87 with radius=5", pm_radius=30": M87 itself (at 22", low PM) must be excluded!
+    rep_off = check_known_catalogs(187.705930, 12.397234, radius_arcsec=5.0, pm_radius_arcsec=30.0, check_literature=False)
+    assert all(h.sep_arcsec is not None and h.sep_arcsec <= 5.0 for h in rep_off.hits)
+    assert not any("M 87" == h.identifier for h in rep_off.hits)
+
+    # 3. IRSA AllWISE build_cone_adql(include_distance=True) works live without ORA-01722
+    sql_wise = build_cone_adql("allwise_p3as_psd", 42.2300, 14.0176, 10.0, top=3, include_distance=True)
+    df_wise = _irsa_tap_csv(
+        sql_wise, namespace="test_irsa", timeout=30, max_attempts=2,
+        use_cache=False, force=True, cache_dir=tmp_path,
+    )
+    assert len(df_wise) >= 1 and "sep_arcsec" in df_wise.columns
+
+    # 4. Extended variable catalogs (Prsa+2022 TESS EB) + object-name + DESI target resolution
+    rep_eb = check_known_catalogs(
+        83.81861, -5.38969, radius_arcsec=15.0, check_literature=False,
+        check_variable_catalogs=True, cache_dir=tmp_path,
+    )
+    assert rep_eb.services["TESS_EB_Prsa2022"] == "MATCH_FOUND"
+    assert rep_eb.is_known_variable_or_candidate is True
+
+    resolved = resolve_object_name("Barnard's Star")
+    assert abs(resolved["ra"] - 269.452) < 0.02
+
+    desi_hits = resolve_desi_target(49.42222, -5.46855, survey="main", program="dark", radius_arcsec=5.0)
+    assert any(h["targetid"] == 39627652809626439 for h in desi_hits)
+
+    # 5. Mission 2 & 3: ls-dr10-resid, dss1, dss2-red, ps1 cutouts, fast Gator NEOWISE, and MAST CAOM
+    from skyvet.archives import fetch_neowise, query_mast_imaging
+
+    for layer in ("ls-dr10-resid", "dss2-red", "ps1", "dss1"):
+        img = fetch_cutout(49.42222, -5.46855, survey=layer, size_px=64, cache_dir=tmp_path)
+        assert len(img) > 500 and img[:2] == b"\xff\xd8"
+
+    neo_df = fetch_neowise(42.2300, 14.0176, radius_arcsec=3.5, timeout=20, cache_dir=tmp_path)
+    assert len(neo_df) > 20
+    assert (neo_df["qual_frame"] > 0).all()
+
+    mast_df = query_mast_imaging(187.70593, 12.391123, radius_arcsec=15.0, top=5, cache_dir=tmp_path)
+    assert len(mast_df) >= 1
+    assert set(mast_df["obs_collection"]).issubset({"HST", "JWST", "EUCLID"})

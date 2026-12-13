@@ -1,6 +1,7 @@
 """skyvet: schema-pinned astronomy archive vetting, SkyLake connector, and Numba kernels."""
 
 from .archives import (
+    desi_healpix_from_radec,
     fetch_allwise,
     fetch_cutout,
     fetch_desi_cframe_exposures,
@@ -12,6 +13,9 @@ from .archives import (
     gaia_tap_query,
     get_cache_dir,
     heasarc_tap_query,
+    list_tess_sectors,
+    query_mast_imaging,
+    resolve_desi_target,
 )
 from .kernels import (
     DEFAULT_MW_PARAMS,
@@ -37,9 +41,11 @@ from .schemas import (
     get_schema,
     list_schemas,
     parse_gaia_array,
+    parse_tic_id,
     stpubdata_kepler_prefix,
     stpubdata_tess_prefix,
     validate_columns,
+    validate_coordinates,
 )
 from .vet import (
     CatalogHit,
@@ -51,11 +57,13 @@ from .vet import (
     audit_gaia_nss_orbit,
     check_known_catalogs,
     format_jname,
+    parse_sky_coords,
+    resolve_object_name,
     verify_desi_exposures,
     verify_tess_centroid,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -71,10 +79,13 @@ __all__ = [
     "get_schema",
     "list_schemas",
     "parse_gaia_array",
+    "parse_tic_id",
     "stpubdata_kepler_prefix",
     "stpubdata_tess_prefix",
     "validate_columns",
+    "validate_coordinates",
     # archives
+    "desi_healpix_from_radec",
     "fetch_allwise",
     "fetch_cutout",
     "fetch_desi_cframe_exposures",
@@ -86,6 +97,9 @@ __all__ = [
     "gaia_tap_query",
     "get_cache_dir",
     "heasarc_tap_query",
+    "list_tess_sectors",
+    "query_mast_imaging",
+    "resolve_desi_target",
     # kernels
     "DEFAULT_MW_PARAMS",
     "asymmetric_dip_scan",
@@ -108,6 +122,8 @@ __all__ = [
     "audit_gaia_nss_orbit",
     "check_known_catalogs",
     "format_jname",
+    "parse_sky_coords",
+    "resolve_object_name",
     "verify_desi_exposures",
     "verify_tess_centroid",
 ]

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import numbers
 import re
 from typing import Any, Iterable, Sequence
 
@@ -41,6 +42,7 @@ VIZIER_ASU_ENDPOINTS = (
 ALERCE_ZTF_OBJECTS = "https://api.alerce.online/ztf/v1/objects/"
 OPENALEX_WORKS = "https://api.openalex.org/works"
 ARXIV_API = "https://export.arxiv.org/api/query"
+CDS_SESAME_URL = "https://cdsweb.u-strasbg.fr/cgi-bin/nph-sesame/-oI/SNV"
 
 
 @dataclass(frozen=True)
@@ -208,6 +210,8 @@ SCHEMAS: dict[str, TableSchema] = {
             "highest_peaks_ratio is returned in CSV as a stringified array/tuple such as '(1.956746, NaN)' — parse with parse_gaia_array().",
             "Note ESA spelling n_sucessive_empty_bins (single 'c').",
             "ADQL booleans (e.g. tuwe_uncertainty_rescaled) require string literals 'true'/'false'.",
+            "Roughly 26% of rows (SB1, SB2, EclipsingBinary) have NULL ra/dec; cone-search gaiadr4.gaia_source and join on source_id.",
+            "EclipsingBinary rows use significance = 0.0 as a placeholder; rv_assumed_sb2 lives on gaiadr4.gaia_source.",
         ),
         column_aliases={
             "nss_solution_type": "solution_type",
@@ -808,7 +812,9 @@ SCHEMAS: dict[str, TableSchema] = {
         ),
         gotchas=(
             "Always apply quality gates: qual_frame > 0 AND qi_fact > 0 AND saa_sep > 0.",
+            "Filter moon_masked = '00' (CHAR column, not integer) and w1sigmpro IS NOT NULL to reject moon-contaminated frames and upper limits.",
             "Keep cone radii small (<= 5 arcsec) on IRSA TAP because neowiser_p1bs_psd contains >180B single-exposure detections.",
+            "IRSA Oracle TAP rejects DISTANCE(POINT(...)) (ORA-01722); build_cone_adql(include_distance=True) emits pure ADQL Haversine without ORDER BY.",
         ),
         notes="NASA NEOWISE-R Single Exposure (L1b) Source Table on IRSA TAP.",
     ),
@@ -836,6 +842,7 @@ SCHEMAS: dict[str, TableSchema] = {
         ),
         gotchas=(
             "Check cc_flags == '0000' and ext_flg == 0 for uncontaminated point-source photometry.",
+            "IRSA Oracle TAP rejects DISTANCE(POINT(...)) (ORA-01722); build_cone_adql(include_distance=True) emits pure ADQL Haversine without ORDER BY.",
         ),
         notes="AllWISE Source Catalog on IRSA TAP.",
     ),
@@ -853,8 +860,8 @@ SCHEMAS: dict[str, TableSchema] = {
         ),
         default_select=("oid", "filter", "mjd", "mag", "magerr", "catflags"),
         gotchas=(
-            "Always filter light-curve points on catflags == 0 to reject cloudy/cosmic/edge frames.",
-            "Response is keyed by ZTF OID string with nested 'meta' and 'lc' arrays.",
+            "SNAD ZTF v3 pre-filters catflags == 0 server-side and may omit the catflags field from per-point JSON records.",
+            "Response is keyed by ZTF OID string with nested 'meta' and 'lc' arrays; group light curves by oid/filter because each band has its own OID.",
         ),
         notes="SNAD ZTF Data Release v3 cone-search light-curve REST API.",
     ),
@@ -942,7 +949,7 @@ SCHEMAS: dict[str, TableSchema] = {
         default_select=("TIME", "KSPSAP_FLUX", "SAP_FLUX", "QUALITY"),
         gotchas=(
             "Unsigned S3 prefix is mast/hlsp/qlp/s{sector:04d}/{tic16[0:4]}/{tic16[4:8]}/{tic16[8:12]}/{tic16[12:16]}/ (note leading mast/ prefix).",
-            "Files end with _llc.fits.",
+            "Files end with _llc.fits. QLP provides FFI light curves only (Target Pixel Files _tp.fits are SPOC-only).",
         ),
         notes="MIT Quick-Look Pipeline (QLP) TESS FFI light curves on s3://stpubdata.",
     ),
@@ -1012,9 +1019,9 @@ def parse_gaia_array(value: Any) -> list[float]:
     """
     if value is None:
         return []
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float)) or (isinstance(value, numbers.Real) and not isinstance(value, bool)):
         v = float(value)
-        return [v] if not math.isnan(v) else [math.nan]
+        return [] if math.isnan(v) else [v]
     if isinstance(value, (list, tuple)):
         out: list[float] = []
         for item in value:
@@ -1072,6 +1079,74 @@ def validate_columns(table: str, columns: Sequence[str]) -> None:
         )
 
 
+def validate_coordinates(
+    ra: float,
+    dec: float,
+    radius_arcsec: float | None = None,
+    *,
+    allow_wrap_ra: bool = False,
+    allow_zero_radius: bool = False,
+) -> tuple[float, float]:
+    """Validate sky coordinates (and optional cone radius), returning ``(ra, dec)``.
+
+    Raises ``ValueError`` if ``ra``, ``dec``, or ``radius_arcsec`` is boolean,
+    non-finite (``NaN``/``Inf``), out of physical range (``dec`` outside
+    ``[-90, 90]``, ``ra`` outside ``[0, 360]`` unless ``allow_wrap_ra=True``),
+    or non-positive radius.
+    """
+    if isinstance(ra, bool) or isinstance(dec, bool):
+        raise ValueError(f"Coordinates must be numeric degrees, not bool: ra={ra!r}, dec={dec!r}")
+    try:
+        ra_f = float(ra)
+        dec_f = float(dec)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Coordinates must be numeric degrees: ra={ra!r}, dec={dec!r}") from exc
+
+    if not (math.isfinite(ra_f) and math.isfinite(dec_f)):
+        raise ValueError(f"Coordinates must be finite: ra={ra_f}, dec={dec_f}")
+    if not (-90.0 <= dec_f <= 90.0):
+        raise ValueError(f"Declination out of range [-90, 90]: dec={dec_f}")
+    if allow_wrap_ra:
+        ra_f = ra_f % 360.0
+    elif not (0.0 <= ra_f <= 360.0):
+        raise ValueError(f"Right ascension out of range [0, 360]: ra={ra_f}")
+
+    if radius_arcsec is not None:
+        if isinstance(radius_arcsec, bool):
+            raise ValueError(f"radius_arcsec must be numeric, not bool: {radius_arcsec!r}")
+        try:
+            rad_f = float(radius_arcsec)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"radius_arcsec must be numeric, got {radius_arcsec!r}") from exc
+        if not math.isfinite(rad_f):
+            raise ValueError(f"radius_arcsec must be finite, got {rad_f}")
+        if allow_zero_radius:
+            if rad_f < 0.0:
+                raise ValueError(f"radius_arcsec must be non-negative, got {rad_f}")
+        elif rad_f <= 0.0:
+            raise ValueError(f"radius_arcsec must be positive, got {rad_f}")
+
+    return ra_f, dec_f
+
+
+def parse_tic_id(tic_id: int | str) -> int:
+    """Parse an integer or prefixed string TIC identifier (e.g. ``'TIC 100100827'``)."""
+    if isinstance(tic_id, bool):
+        raise ValueError(f"Invalid TIC identifier: {tic_id!r}")
+    if isinstance(tic_id, numbers.Integral):
+        val = int(tic_id)
+    elif isinstance(tic_id, str):
+        cleaned = re.sub(r"^\s*TIC[\s_-]*", "", tic_id.strip(), flags=re.IGNORECASE)
+        if not cleaned.isdigit():
+            raise ValueError(f"Invalid TIC identifier: {tic_id!r}")
+        val = int(cleaned)
+    else:
+        raise ValueError(f"Invalid TIC identifier: {tic_id!r}")
+    if val <= 0:
+        raise ValueError(f"TIC identifier must be positive, got {val}")
+    return val
+
+
 # ---------------------------------------------------------------------------
 # ADQL & Archive URL Builders
 # ---------------------------------------------------------------------------
@@ -1089,17 +1164,20 @@ def build_cone_adql(
     include_distance: bool = False,
     validate: bool = True,
 ) -> str:
-    """Build a schema-validated ADQL cone-search query for a TAP table."""
+    """Build a schema-validated ADQL cone-search query for a TAP table.
+
+    For IRSA Oracle TAP tables (``archive == 'irsa'``), ``include_distance=True``
+    emits a pure ADQL Haversine expression instead of ``DISTANCE(POINT(...))``
+    (which IRSA rejects with ``ORA-01722``) and omits automatic ``ORDER BY``
+    unless ``order_by`` is explicitly supplied.
+    """
     schema = get_schema(table)
     if not schema.ra_col or not schema.dec_col:
         raise ValueError(
             f"Table '{schema.table}' does not expose spatial ra/dec columns. "
             f"{' '.join(schema.gotchas)}"
         )
-    if not (0.0 <= ra <= 360.0 and -90.0 <= dec <= 90.0):
-        raise ValueError(f"Coordinates out of range: ra={ra}, dec={dec}")
-    if radius_arcsec <= 0.0:
-        raise ValueError(f"radius_arcsec must be positive, got {radius_arcsec}")
+    ra_f, dec_f = validate_coordinates(ra, dec, radius_arcsec)
 
     cols = list(columns) if columns is not None else list(schema.default_select)
     if validate:
@@ -1107,22 +1185,34 @@ def build_cone_adql(
 
     select_items = list(cols)
     if include_distance:
-        select_items.append(
-            f"DISTANCE(POINT('ICRS', {schema.ra_col}, {schema.dec_col}), "
-            f"POINT('ICRS', {ra:.7f}, {dec:.7f})) * 3600.0 AS sep_arcsec"
-        )
+        if schema.archive == "irsa":
+            half_deg_rad = math.pi / 360.0
+            deg_rad = math.pi / 180.0
+            rad_to_arcsec = 206264.80624709636
+            select_items.append(
+                f"2.0 * ASIN(SQRT("
+                f"POWER(SIN(({schema.dec_col} - ({dec_f:.7f})) * {half_deg_rad:.16f}), 2) + "
+                f"COS({dec_f:.7f} * {deg_rad:.16f}) * COS({schema.dec_col} * {deg_rad:.16f}) * "
+                f"POWER(SIN(({schema.ra_col} - ({ra_f:.7f})) * {half_deg_rad:.16f}), 2)"
+                f")) * {rad_to_arcsec:.11f} AS sep_arcsec"
+            )
+        else:
+            select_items.append(
+                f"DISTANCE(POINT('ICRS', {schema.ra_col}, {schema.dec_col}), "
+                f"POINT('ICRS', {ra_f:.7f}, {dec_f:.7f})) * 3600.0 AS sep_arcsec"
+            )
 
     top_clause = f"TOP {int(top)} " if top is not None else ""
-    rad_deg = radius_arcsec / 3600.0
+    rad_deg = float(radius_arcsec) / 3600.0
     cone = (
         f"1 = CONTAINS(POINT('ICRS', {schema.ra_col}, {schema.dec_col}), "
-        f"CIRCLE('ICRS', {ra:.7f}, {dec:.7f}, {rad_deg:.7f}))"
+        f"CIRCLE('ICRS', {ra_f:.7f}, {dec_f:.7f}, {rad_deg:.7f}))"
     )
     where_clause = f"{cone} AND ({where})" if where else cone
     sql = f"SELECT {top_clause}{', '.join(select_items)} FROM {schema.table} WHERE {where_clause}"
     if order_by:
         sql += f" ORDER BY {order_by}"
-    elif include_distance:
+    elif include_distance and schema.archive != "irsa":
         sql += " ORDER BY sep_arcsec ASC"
     return sql
 
@@ -1152,8 +1242,15 @@ def build_id_adql(
 
     formatted_ids: list[str] = []
     for item in id_list:
-        if isinstance(item, (int, float)) and not isinstance(item, bool):
+        if isinstance(item, bool):
+            raise ValueError(f"Boolean value is not a valid table identifier: {item!r}")
+        if isinstance(item, numbers.Integral):
             formatted_ids.append(str(int(item)))
+        elif isinstance(item, numbers.Real):
+            val = float(item)
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite numeric identifier: {item!r}")
+            formatted_ids.append(str(int(val)))
         else:
             escaped = str(item).replace("'", "''")
             formatted_ids.append(f"'{escaped}'")
@@ -1193,10 +1290,14 @@ def desi_arm_for_wavelength(wavelength_angstrom: float) -> str:
     return "z"
 
 
-def stpubdata_tess_prefix(tic_id: int, sector: int, pipeline: str = "spoc") -> str:
+def stpubdata_tess_prefix(tic_id: int | str, sector: int, pipeline: str = "spoc") -> str:
     """Return the S3 key prefix on ``s3://stpubdata`` for a TESS TIC/sector."""
-    tic16 = f"{int(tic_id):016d}"
-    sec4 = f"s{int(sector):04d}"
+    tic_num = parse_tic_id(tic_id)
+    sec_num = int(sector)
+    if sec_num <= 0:
+        raise ValueError(f"TESS sector must be positive, got {sector}")
+    tic16 = f"{tic_num:016d}"
+    sec4 = f"s{sec_num:04d}"
     pipe = pipeline.strip().lower()
     if pipe == "spoc":
         return f"tess/public/tid/{sec4}/{tic16[0:4]}/{tic16[4:8]}/{tic16[8:12]}/{tic16[12:16]}/"
@@ -1216,3 +1317,42 @@ def stpubdata_kepler_prefix(kic_id: int, product: str = "lightcurves") -> str:
     raise ValueError(
         f"Unsupported Kepler product '{product}'; expected 'lightcurves' or 'target_pixel_files'."
     )
+
+
+__all__ = [
+    "ALERCE_ZTF_OBJECTS",
+    "ARXIV_API",
+    "CDS_HIPS2FITS_URL",
+    "CDS_SESAME_URL",
+    "DESI_IRON_BASE",
+    "DESI_IRON_EXPOSURES",
+    "DESI_IRON_HEALPIX",
+    "GAIA_TAP_ASYNC",
+    "GAIA_TAP_SYNC",
+    "HEASARC_TAP_SYNC",
+    "IRSA_TAP_SYNC",
+    "LEGACY_CUTOUT_URL",
+    "NED_TAP_SYNC",
+    "OPENALEX_WORKS",
+    "SCHEMAS",
+    "SIMBAD_TAP_ENDPOINTS",
+    "SNAD_ZTF_V3_CIRCLE",
+    "STSCI_S3_BUCKET",
+    "STSCI_S3_HTTP_BASE",
+    "TableSchema",
+    "VIZIER_ASU_ENDPOINTS",
+    "adql_bool",
+    "build_cone_adql",
+    "build_id_adql",
+    "desi_arm_for_wavelength",
+    "desi_cframe_url",
+    "desi_coadd_url",
+    "get_schema",
+    "list_schemas",
+    "parse_gaia_array",
+    "parse_tic_id",
+    "stpubdata_kepler_prefix",
+    "stpubdata_tess_prefix",
+    "validate_columns",
+    "validate_coordinates",
+]

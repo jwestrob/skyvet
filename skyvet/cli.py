@@ -11,6 +11,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from . import __version__
 from .kernels import (
     asymmetric_dip_scan,
     batch_pspl_fit,
@@ -21,7 +22,12 @@ from .kernels import (
     mw_potential_and_acc,
 )
 from .lake import SkyLake
-from .vet import check_known_catalogs, verify_desi_exposures
+from .vet import (
+    check_known_catalogs,
+    parse_sky_coords,
+    resolve_object_name,
+    verify_desi_exposures,
+)
 
 
 def run_benchmarks(
@@ -237,20 +243,37 @@ def run_benchmarks(
 
 
 def _cmd_vet(args: argparse.Namespace) -> int:
+    identifiers = list(args.id or [])
+    if args.name:
+        if args.ra is not None or args.dec is not None:
+            raise ValueError("Specify either positional (ra, dec) OR --name, not both.")
+        resolved = resolve_object_name(args.name)
+        ra_f, dec_f = resolved["ra"], resolved["dec"]
+        if args.name not in identifiers:
+            identifiers.append(args.name)
+    else:
+        if args.ra is None or args.dec is None:
+            raise ValueError("Provide positional RA and Dec (degrees or sexagesimal), or use --name.")
+        ra_f, dec_f = parse_sky_coords(args.ra, args.dec)
+
     report = check_known_catalogs(
-        args.ra,
-        args.dec,
+        ra_f,
+        dec_f,
         radius_arcsec=args.radius,
         pm_radius_arcsec=args.pm_radius,
+        epoch=args.epoch,
         lake_path=args.lake,
         skydex_dir=args.skydex,
-        identifiers=args.id,
+        identifiers=identifiers,
         check_literature=not args.no_lit,
+        check_variable_catalogs=args.extended,
     )
     if args.json:
         print(report.to_json())
     else:
         print(report.summary())
+    if not report.complete and not args.allow_incomplete:
+        return 3
     return 0
 
 
@@ -262,22 +285,28 @@ def _cmd_desi_cframe(args: argparse.Namespace) -> int:
         args.healpix,
         args.waves,
         min_snr=args.min_snr,
+        direction=args.direction,
+        check_petal_sky=not args.no_sky_check,
     )
     if args.json:
         print(json.dumps(asdict(audit), indent=2))
     else:
         print(
             f"DESI TARGETID {audit.targetid} ({audit.survey}/{audit.program}/hp{audit.healpix}) | "
-            f"exposures={audit.n_exposures} | passed={audit.passed} | cosmic_ray={audit.cosmic_ray_flag}"
+            f"exposures={audit.n_exposures} | passed={audit.passed} | "
+            f"cosmic_ray={audit.cosmic_ray_flag} | sky_resid={audit.sky_residual_flag}"
         )
         for label, info in audit.lines.items():
-            snrs = ", ".join(f"{s:+.1f}s" if s is not None else "n/a" for s in info["snrs"])
+            snrs = ", ".join(f"{s:+.1f}sigma" if s is not None else "n/a" for s in info["snrs"])
+            sky_s = ", ".join(f"{s:+.1f}sigma" if s is not None else "n/a" for s in info.get("petal_sky_snrs", []))
             print(
-                f"  {label:10s} (arm {info['arm']}): {info['n_confirmed']}/{info['n_valid']} "
-                f"confirmed [{snrs}]"
+                f"  {label:10s} (arm {info['arm']}, {info.get('direction', 'emission')}): "
+                f"{info['n_confirmed']}/{info['n_valid']} confirmed [{snrs}] | petal_sky=[{sky_s}]"
             )
         if audit.flags:
             print(f"  Flags: {'; '.join(audit.flags)}")
+    if args.strict and not audit.passed:
+        return 1
     return 0
 
 
@@ -320,18 +349,26 @@ def build_parser() -> argparse.ArgumentParser:
         prog="skyvet",
         description="Schema-pinned astronomical archive vetting, SkyLake queries, and Numba physics benchmarks.",
     )
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="command", required=True)
 
     # skyvet vet
-    p_vet = sub.add_parser("vet", help="Run parallel multi-archive catalog vetting at (ra, dec).")
-    p_vet.add_argument("ra", type=float, help="Right Ascension in degrees (ICRS).")
-    p_vet.add_argument("dec", type=float, help="Declination in degrees (ICRS).")
+    p_vet = sub.add_parser(
+        "vet",
+        help="Run parallel multi-archive catalog vetting at (ra, dec) or --name.",
+    )
+    p_vet.add_argument("ra", nargs="?", default=None, type=str, help="Right Ascension in degrees or sexagesimal.")
+    p_vet.add_argument("dec", nargs="?", default=None, type=str, help="Declination in degrees or sexagesimal.")
+    p_vet.add_argument("--name", type=str, default=None, help="Resolve an astronomical object name via Sesame/Gaia/HEASARC.")
     p_vet.add_argument("--radius", type=float, default=15.0, help="Primary cone radius in arcsec (default: 15).")
     p_vet.add_argument("--pm-radius", type=float, default=30.0, help="SIMBAD high-PM radius in arcsec (default: 30).")
+    p_vet.add_argument("--epoch", type=float, default=None, help="Observation epoch in decimal years for PM back-propagation.")
     p_vet.add_argument("--lake", type=str, default=None, help="Optional path to local SkyLake DuckDB file.")
     p_vet.add_argument("--skydex", type=str, default=None, help="Optional path to local skydex directory.")
     p_vet.add_argument("--id", action="append", default=[], help="Optional known identifier/alias (repeatable).")
+    p_vet.add_argument("--extended", action="store_true", help="Also query Prsa TESS EB, ASAS-SN, ExoFOP CTOI, and Gaia DR4 Vari/NSS.")
     p_vet.add_argument("--no-lit", action="store_true", help="Skip OpenAlex/arXiv literature lookup.")
+    p_vet.add_argument("--allow-incomplete", action="store_true", help="Exit 0 even if one or more archive backends are unavailable.")
     p_vet.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_vet.set_defaults(func=_cmd_vet)
 
@@ -346,6 +383,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_desi.add_argument("healpix", type=int, help="DESI nside=64 nested HEALPix index.")
     p_desi.add_argument("--waves", type=float, nargs="+", required=True, help="Observed wavelengths in Angstroms.")
     p_desi.add_argument("--min-snr", type=float, default=3.0, help="Per-exposure confirmation SNR threshold.")
+    p_desi.add_argument(
+        "--direction",
+        choices=("emission", "absorption", "either"),
+        default="emission",
+        help="Feature polarity to verify (default: emission).",
+    )
+    p_desi.add_argument("--no-sky-check", action="store_true", help="Disable same-petal SKY fiber residual check.")
+    p_desi.add_argument("--strict", action="store_true", help="Exit non-zero if exposure verification fails.")
     p_desi.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_desi.set_defaults(func=_cmd_desi_cframe)
 
@@ -381,7 +426,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (ValueError, KeyError, FileNotFoundError, RuntimeError) as exc:
+        print(f"skyvet: error: {exc}", file=sys.stderr)
+        return 2
+
+
+__all__ = ["build_parser", "main", "run_benchmarks"]
 
 
 if __name__ == "__main__":
