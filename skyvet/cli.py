@@ -267,6 +267,7 @@ def _cmd_vet(args: argparse.Namespace) -> int:
         identifiers=identifiers,
         check_literature=not args.no_lit,
         check_variable_catalogs=args.extended,
+        exclude_gaia_nss_self=args.exclude_gaia_nss_self,
     )
     if args.json:
         print(report.to_json())
@@ -367,6 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vet.add_argument("--skydex", type=str, default=None, help="Optional path to local skydex directory.")
     p_vet.add_argument("--id", action="append", default=[], help="Optional known identifier/alias (repeatable).")
     p_vet.add_argument("--extended", action="store_true", help="Also query Prsa TESS EB, ASAS-SN, ExoFOP CTOI, and Gaia DR4 Vari/NSS.")
+    p_vet.add_argument("--exclude-gaia-nss-self", action="store_true", help="Exclude gaiadr4.nss_two_body_orbit self-hits from is_known when --extended is enabled.")
     p_vet.add_argument("--no-lit", action="store_true", help="Skip OpenAlex/arXiv literature lookup.")
     p_vet.add_argument("--allow-incomplete", action="store_true", help="Exit 0 even if one or more archive backends are unavailable.")
     p_vet.add_argument("--json", action="store_true", help="Emit JSON output.")

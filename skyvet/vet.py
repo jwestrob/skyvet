@@ -178,6 +178,8 @@ class VetReport:
     exact_matches: list[CatalogHit] = field(default_factory=list)
     high_pm_matches: list[CatalogHit] = field(default_factory=list)
     photometry_only_hits: list[CatalogHit] = field(default_factory=list)
+    is_known_external: bool = False
+    gaia_nss_self_hits: list[CatalogHit] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -190,6 +192,7 @@ class VetReport:
         lines = [
             f"VetReport {self.jname} (RA={self.ra:.6f}, Dec={self.dec:+.6f}) | "
             f"status={self.status} | known={self.is_known} | "
+            f"external={self.is_known_external} | "
             f"var_or_cand={self.is_known_variable_or_candidate} | "
             f"static={self.has_static_counterpart} | {comp_str}",
             f"  Services : {', '.join(f'{k}={v}' for k, v in sorted(self.services.items()))}",
@@ -1160,7 +1163,10 @@ def _query_literature(
 
     found: list[dict[str, Any]] = []
     seen_titles: set[str] = set()
-    any_ok = False
+    oa_ok = False
+    oa_failed = False
+    arxiv_ok = False
+    arxiv_failed = False
     errs: list[str] = []
 
     for term in list(queries)[:3]:
@@ -1177,7 +1183,7 @@ def _query_literature(
                 oa_params["mailto"] = oa_mailto
             r = sess.get(OPENALEX_WORKS, params=oa_params, timeout=timeout)
             if r.status_code == 200:
-                any_ok = True
+                oa_ok = True
                 for w in r.json().get("results") or []:
                     title = str(w.get("title") or "").strip()
                     key = title.lower()
@@ -1193,11 +1199,14 @@ def _query_literature(
                             }
                         )
             elif r.status_code in (401, 403, 429):
+                oa_failed = True
                 hint = " (set OPENALEX_API_KEY env var)" if not oa_key else ""
                 errs.append(f"OpenAlex HTTP {r.status_code}{hint}")
             else:
+                oa_failed = True
                 errs.append(f"OpenAlex HTTP {r.status_code}")
         except Exception as exc:
+            oa_failed = True
             errs.append(f"OpenAlex {type(exc).__name__}: {exc}")
 
         # arXiv (respect 3-second polite spacing to avoid HTTP 429)
@@ -1209,7 +1218,7 @@ def _query_literature(
                 timeout=timeout,
             )
             if ra_resp.status_code == 200 and "<feed" in ra_resp.text:
-                any_ok = True
+                arxiv_ok = True
                 entries = re.findall(r"<entry>(.*?)</entry>", ra_resp.text, re.S)
                 for ent in entries[:3]:
                     tm = re.search(r"<title>(.*?)</title>", ent, re.S)
@@ -1230,16 +1239,21 @@ def _query_literature(
                                 }
                             )
             elif ra_resp.status_code == 429:
+                arxiv_failed = True
                 errs.append("arXiv HTTP 429 (rate limited)")
             else:
+                arxiv_failed = True
                 errs.append(f"arXiv HTTP {ra_resp.status_code}")
         except Exception as exc:
+            arxiv_failed = True
             errs.append(f"arXiv {type(exc).__name__}: {exc}")
 
     err_summary = "; ".join(dict.fromkeys(errs)) if errs else None
-    if not any_ok:
+    if found:
+        return "MATCH_FOUND", found, err_summary
+    if oa_failed or arxiv_failed or not (oa_ok or arxiv_ok):
         return "UNAVAILABLE", [], err_summary or "OpenAlex and arXiv unavailable"
-    return ("MATCH_FOUND" if found else "CLEAR"), found, err_summary
+    return "CLEAR", [], None
 
 
 def _check_skydex_local(
@@ -1320,6 +1334,8 @@ def check_known_catalogs(
     identifiers: Sequence[str] | None = None,
     check_literature: bool = True,
     check_variable_catalogs: bool = False,
+    exclude_gaia_source_ids: Sequence[int | str] | None = None,
+    exclude_gaia_nss_self: bool = False,
     use_cache: bool = False,
     cache_dir: str | Path | None = None,
     timeout: int = 15,
@@ -1336,9 +1352,11 @@ def check_known_catalogs(
 
     Distinguishes static counterparts (``has_static_counterpart``) and bare
     photometry (``photometry_only_hits``) from known variables/transients/
-    candidates (``is_known_variable_or_candidate``), and explicitly reports
-    service outages via ``complete``, ``status``, ``n_ok``, ``n_failed``, and
-    ``error_details``.
+    candidates (``is_known_variable_or_candidate``), separates external catalog
+    matches (``is_known_external``) from Gaia DR4 Vari/NSS self-matches
+    (configurable via ``exclude_gaia_source_ids`` / ``exclude_gaia_nss_self``),
+    and explicitly reports service outages via ``complete``, ``status``,
+    ``n_ok``, ``n_failed``, and ``error_details``.
     """
     ra_f, dec_f = validate_coordinates(ra, dec, radius_arcsec)
     validate_coordinates(ra_f, dec_f, pm_radius_arcsec, allow_zero_radius=True)
@@ -1388,11 +1406,22 @@ def check_known_catalogs(
                 error_details[name] = f"{type(exc).__name__}: {exc}"
 
     # Partition hits honestly: exact on-position vs PM-verified high-PM vs photometry-only.
-    # Reject unrelated low-PM field objects lying outside radius_arcsec in the PM annulus!
+    # Reject unrelated low-PM field objects lying outside radius_arcsec in the PM annulus,
+    # and optionally isolate Gaia DR4 Vari/NSS target self-hits from external novelty checks.
+    excl_sids: set[str] = set()
+    if exclude_gaia_source_ids is not None:
+        for item in exclude_gaia_source_ids:
+            if item is None:
+                continue
+            tok = re.sub(r"^\s*Gaia\s+DR\d+\s+", "", str(item).strip(), flags=re.IGNORECASE)
+            if tok:
+                excl_sids.add(tok)
+
     kept_hits: list[CatalogHit] = []
     exact_matches: list[CatalogHit] = []
     high_pm_matches: list[CatalogHit] = []
     photometry_only_hits: list[CatalogHit] = []
+    gaia_nss_self_hits: list[CatalogHit] = []
 
     # Track maximum proper motion within pm_radius_arcsec before annulus filtering
     pm_vals = [
@@ -1405,6 +1434,16 @@ def check_known_catalogs(
     for hit in raw_hits:
         sep = hit.sep_arcsec
         is_phot = _is_photometry_only_hit(hit)
+
+        if hit.service == "Gaia_DR4_Vari_NSS":
+            sid = str(hit.extra.get("source_id") or "")
+            tbl = str(hit.extra.get("table") or "")
+            if (sid and sid in excl_sids) or (
+                exclude_gaia_nss_self and tbl == "gaiadr4.nss_two_body_orbit"
+            ):
+                hit.extra["gaia_self_excluded"] = True
+                gaia_nss_self_hits.append(hit)
+                continue
 
         if hit.service == "SIMBAD" and sep is not None and sep > rad_f:
             cat_ra = hit.extra.get("ra")
@@ -1435,14 +1474,19 @@ def check_known_catalogs(
         else:
             exact_matches.append(hit)
 
-    # Update SIMBAD service status if all annulus objects were unrelated field stars
+    # Update service status if all raw hits were filtered (annulus stars or excluded Gaia self-hits)
     if services.get("SIMBAD") == "MATCH_FOUND" and not any(h.service == "SIMBAD" for h in kept_hits):
         services["SIMBAD"] = "CLEAR"
+    if services.get("Gaia_DR4_Vari_NSS") == "MATCH_FOUND" and not any(
+        h.service == "Gaia_DR4_Vari_NSS" for h in kept_hits
+    ):
+        services["Gaia_DR4_Vari_NSS"] = "CLEAR"
 
     kept_hits.sort(key=lambda h: h.sep_arcsec if h.sep_arcsec is not None else 9e9)
     exact_matches.sort(key=lambda h: h.sep_arcsec if h.sep_arcsec is not None else 9e9)
     high_pm_matches.sort(key=lambda h: h.sep_arcsec if h.sep_arcsec is not None else 9e9)
     photometry_only_hits.sort(key=lambda h: h.sep_arcsec if h.sep_arcsec is not None else 9e9)
+    gaia_nss_self_hits.sort(key=lambda h: h.sep_arcsec if h.sep_arcsec is not None else 9e9)
 
     # Harvest deduplicated aliases from user identifiers + verified hits
     alias_order: list[str] = []
@@ -1506,6 +1550,10 @@ def check_known_catalogs(
     has_static = bool(kept_hits)
     is_known_var = any(_is_variable_or_candidate_hit(h) for h in exact_matches + high_pm_matches)
     is_known = bool(exact_matches or high_pm_matches or skylake_hits or skydex_hits)
+    external_matches = [
+        h for h in exact_matches + high_pm_matches if h.service != "Gaia_DR4_Vari_NSS"
+    ]
+    is_known_external = bool(external_matches or skylake_hits or skydex_hits or lit_hits)
 
     n_ok = sum(1 for st in services.values() if st in {"CLEAR", "MATCH_FOUND"})
     n_failed = sum(1 for st in services.values() if st == "UNAVAILABLE")
@@ -1541,6 +1589,8 @@ def check_known_catalogs(
         exact_matches=exact_matches,
         high_pm_matches=high_pm_matches,
         photometry_only_hits=photometry_only_hits,
+        is_known_external=is_known_external,
+        gaia_nss_self_hits=gaia_nss_self_hits,
     )
 
 
@@ -2227,6 +2277,9 @@ def _audit_single_nss_row(
 
     is_eb = "eclipsingbinary" in sol_low
     is_sb2_class = ("sb2" in sol_low) or ("eclipsingspectro" in sol_low)
+    is_sb2_solution = ("sb2" in sol_low) or (
+        ("eclipsingspectro" in sol_low) and (_as_float(row.get("semi_amplitude_secondary")) is not None)
+    )
     eff_max_gof = float(max_gof) if max_gof is not None else (15.0 if is_sb2_class else 5.0)
 
     flags: list[str] = []
@@ -2234,13 +2287,16 @@ def _audit_single_nss_row(
     metrics: dict[str, Any] = {}
     n_checks = 0
 
-    # 1. Hidden SB2 flag
+    # 1. Hidden SB2 flag (expected on explicit SB2 solutions; contaminant on SB1/astrometric fits)
     sb2 = _as_bool(row.get("rv_assumed_sb2"))
     metrics["rv_assumed_sb2"] = sb2
     if sb2 is not None:
         n_checks += 1
         if sb2 is True:
-            flags.append("rv_assumed_sb2=True (double-lined spectroscopic binary contamination)")
+            if is_sb2_solution:
+                metrics["rv_assumed_sb2_expected"] = True
+            else:
+                flags.append("rv_assumed_sb2=True (double-lined spectroscopic binary contamination)")
     elif any(tok in sol_low for tok in ("sb1", "orbitalalternative")):
         warnings_list.append("rv_assumed_sb2_absent (join gaiadr4.gaia_source to verify SB2 status)")
 

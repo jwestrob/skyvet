@@ -102,7 +102,8 @@ def test_p0_mc_encounter_identical_trajectories_exact_p1_and_validation() -> Non
     x2 = np.array([-7.827883322077649, 0.002035296011740864, -0.1450914749088282])
     v2 = np.array([0.4675029770224061, -233.05446025234716, -6.4460265236106835])
     res = mc_encounter_pvalue(
-        x1, v1, x2, v2, dt_myr=-0.1, n_steps=300, n_mc=400, velocity_pool=np.array([v2]), seed=1
+        x1, v1, x2, v2, dt_myr=-0.1, n_steps=300, n_mc=400,
+        scramble="second", velocity_pool=np.array([v2]), seed=1,
     )
     assert res["n_closer"] == 400
     assert res["p_value"] == 1.0

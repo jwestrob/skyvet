@@ -52,6 +52,17 @@ def test_live_gaia_dr4_schemas_and_alerts(tmp_path: Path) -> None:
     assert len(df_gl) == 5
     assert int(df_gl["component_id"].min()) >= 1
 
+    # 3. Verify gaiadr4.nss_acceleration_astro schema live
+    df_acc = gaia_tap_query(
+        "SELECT TOP 3 source_id, solution_type, acceleration_ra, acceleration_dec, significance "
+        "FROM gaiadr4.nss_acceleration_astro",
+        cache_dir=tmp_path,
+    )
+    assert len(df_acc) == 3
+    assert {"source_id", "solution_type", "acceleration_ra", "acceleration_dec"}.issubset(
+        set(df_acc.columns)
+    )
+
 
 @pytest.mark.live
 def test_live_heasarc_erass1main(tmp_path: Path) -> None:
@@ -125,9 +136,19 @@ def test_live_stpubdata_tess_s3(tmp_path: Path) -> None:
     lc_path2 = fetch_tess_s3("TIC 25155310", 1, product="lc", pipeline="spoc", cache_dir=tmp_path)
     assert lc_path2 == lc_path
 
-    # Live MAST sector discovery
+    # Live MAST sector discovery (SPOC and HLSP TESS-SPOC)
     sectors = list_tess_sectors("TIC 100100827", pipeline="spoc", cache_dir=tmp_path)
     assert 2 in sectors and len(sectors) >= 5
+
+    hlsp_sectors = list_tess_sectors(25155310, pipeline="tess-spoc", cache_dir=tmp_path)
+    assert 1 in hlsp_sectors
+
+    # Live HLSP TESS-SPOC unsigned S3 fetch
+    hlsp_path = fetch_tess_s3(25155310, 1, product="lc", pipeline="tess-spoc", cache_dir=tmp_path)
+    assert hlsp_path.exists()
+    assert hlsp_path.name.startswith("hlsp_tess-spoc")
+    assert hlsp_path.name.endswith("_lc.fits")
+    assert hlsp_path.stat().st_size > 10_000
 
 
 @pytest.mark.live

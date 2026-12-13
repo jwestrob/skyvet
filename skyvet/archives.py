@@ -54,7 +54,7 @@ from .schemas import (
     validate_coordinates,
 )
 
-USER_AGENT = "skyvet/0.2.0 (https://github.com/jwestrob/skyvet; scientific research)"
+USER_AGENT = "skyvet/0.2.1 (https://github.com/jwestrob/skyvet; scientific research)"
 MAST_INVOKE_URL = "https://mast.stsci.edu/api/v0/invoke"
 MAST_CAOM_TAP_SYNC = "https://mast.stsci.edu/vo-tap/api/v0.1/caom/sync"
 IRSA_GATOR_URL = "https://irsa.ipac.caltech.edu/cgi-bin/Gator/nph-query"
@@ -1548,10 +1548,13 @@ def list_tess_sectors(
 ) -> list[int]:
     """List available TESS observing sectors for ``tic_id`` via public MAST CAOM API."""
     tic_num = parse_tic_id(tic_id)
-    pipe = pipeline.strip().lower()
-    if pipe not in {"spoc", "qlp"}:
-        raise ValueError(f"Unsupported TESS pipeline '{pipeline}'; expected 'spoc' or 'qlp'.")
-    prov = "SPOC" if pipe == "spoc" else "QLP"
+    pipe = pipeline.strip().lower().replace("_", "-")
+    prov_map = {"spoc": "SPOC", "tess-spoc": "TESS-SPOC", "qlp": "QLP"}
+    if pipe not in prov_map:
+        raise ValueError(
+            f"Unsupported TESS pipeline '{pipeline}'; expected 'spoc', 'tess-spoc', or 'qlp'."
+        )
+    prov = prov_map[pipe]
 
     cache_path = _cache_key("tess_sectors", f"{pipe}:{tic_num}", "json", cache_dir)
     if use_cache and not force:
@@ -1610,9 +1613,9 @@ def fetch_tess_s3(
     sector : int
         TESS observing sector number.
     product : {"lc", "tp", "llc"}
-        ``"lc"`` for SPOC ``_lc.fits`` (or QLP ``_llc.fits``), ``"tp"`` for SPOC
-        Target Pixel File ``_tp.fits`` (SPOC only).
-    pipeline : {"spoc", "qlp"}
+        ``"lc"`` for SPOC / TESS-SPOC ``_lc.fits`` (or QLP ``_llc.fits``),
+        ``"tp"`` for SPOC or TESS-SPOC Target Pixel File ``_tp.fits``.
+    pipeline : {"spoc", "tess-spoc", "qlp"}
         Data product pipeline.
     """
     tic_num = parse_tic_id(tic_id)
@@ -1620,34 +1623,43 @@ def fetch_tess_s3(
     if sec_num <= 0:
         raise ValueError(f"TESS sector must be positive, got {sector}")
 
-    pipe = pipeline.strip().lower()
+    pipe = pipeline.strip().lower().replace("_", "-")
     prod = product.strip().lower()
     if pipe == "qlp":
         if prod in {"tp", "tpf"}:
             raise ValueError(
-                "TESS Target Pixel Files ('tp') are available for pipeline='spoc' only; "
+                "TESS Target Pixel Files ('tp') are available for pipeline='spoc' or 'tess-spoc' only; "
                 "QLP provides FFI light curves ('lc'/'llc') only."
             )
         if prod not in {"lc", "lightcurve", "llc"}:
             raise ValueError(f"Unsupported TESS QLP product '{product}'; expected 'lc' or 'llc'.")
         suffix = "_llc.fits"
-    elif pipe == "spoc":
+    elif pipe in {"spoc", "tess-spoc"}:
         if prod in {"tp", "tpf"}:
             suffix = "_tp.fits"
         elif prod in {"lc", "lightcurve"}:
             suffix = "_lc.fits"
         else:
-            raise ValueError(f"Unsupported TESS SPOC product '{product}'; expected 'lc' or 'tp'.")
+            raise ValueError(
+                f"Unsupported TESS {pipe.upper()} product '{product}'; expected 'lc' or 'tp'."
+            )
     else:
-        raise ValueError(f"Unsupported TESS S3 pipeline '{pipeline}'; expected 'spoc' or 'qlp'.")
+        raise ValueError(
+            f"Unsupported TESS S3 pipeline '{pipeline}'; expected 'spoc', 'tess-spoc', or 'qlp'."
+        )
 
-    # Offline-first cache check before contacting S3
+    # Offline-first cache check before contacting S3 (pipeline-scoped to prevent collisions)
     tess_dir = get_cache_dir(cache_dir) / "tess_s3"
     tess_dir.mkdir(parents=True, exist_ok=True)
     tic16 = f"{tic_num:016d}"
     sec_tag = f"s{sec_num:04d}"
     if use_cache and not force:
-        pattern = f"*{sec_tag}*{tic16}*{suffix}"
+        if pipe == "tess-spoc":
+            pattern = f"hlsp_tess-spoc*{tic16}*{sec_tag}*{suffix}"
+        elif pipe == "qlp":
+            pattern = f"hlsp_qlp*{sec_tag}*{tic16}*{suffix}"
+        else:
+            pattern = f"tess*{sec_tag}*{tic16}*{suffix}"
         for cand in sorted(tess_dir.glob(pattern)):
             if _validate_fits_file(cand):
                 return cand

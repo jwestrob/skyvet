@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skyvet"
-version = "0.2.0"
+version = "0.2.1"
 description = "Candidate vetting, clean public archive clients, and fast Numba analysis tools for astronomy"
 readme = "README.md"
 license = "MIT"

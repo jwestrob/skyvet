@@ -275,6 +275,57 @@ SCHEMAS: dict[str, TableSchema] = {
         ),
         notes="Gaia DR4 Variability-Induced Mover (fixed-linear) astrometric solutions.",
     ),
+    "gaiadr4.nss_acceleration_astro": TableSchema(
+        archive="gaia_dr4",
+        table="gaiadr4.nss_acceleration_astro",
+        endpoint=GAIA_TAP_SYNC,
+        id_col="source_id",
+        ra_col="ra",
+        dec_col="dec",
+        response_format="csv",
+        columns=frozenset(
+            {
+                "solution_id", "source_id", "solution_type", "correlations",
+                "obj_func_value", "gof", "significance", "efficiency", "flags",
+                "rv_used", "astrometric_jitter", "rv_used_in_astrometry",
+                "astrometric_n_obs_al", "astrometric_n_good_obs_al", "ra",
+                "ra_error", "dec", "dec_error", "parallax", "parallax_error",
+                "pmra", "pmra_error", "pmdec", "pmdec_error", "pseudocolour",
+                "pseudocolour_error", "acceleration_ra", "acceleration_ra_error",
+                "acceleration_dec", "acceleration_dec_error",
+                "derivative_acceleration_ra", "derivative_acceleration_ra_error",
+                "derivative_acceleration_dec", "derivative_acceleration_dec_error",
+                "ref_flux_g", "flux_factor_cms_vim", "flux_factor_cms_vim_error",
+                "d_ra_var_bary", "d_ra_var_bary_error", "d_dec_var_bary",
+                "d_dec_var_bary_error", "pm_ra_var_bary", "pm_ra_var_bary_error",
+                "pm_dec_var_bary", "pm_dec_var_bary_error",
+                "derivative_acceleration_ra_var",
+                "derivative_acceleration_ra_var_error",
+                "derivative_acceleration_dec_var",
+                "derivative_acceleration_dec_var_error", "acceleration_rho",
+                "acceleration_rho_error", "ruwe", "astrometric_chi2_al",
+                "astrometric_excess_noise", "matched_observations_used",
+                "visibility_periods_available", "visibility_periods_used",
+                "astrometric_sigma5d_max", "blended",
+                "nu_eff_used_in_astrometry", "tuwe", "tuwe_uncertainty_rescaled",
+            }
+        ),
+        default_select=(
+            "source_id", "solution_type", "ra", "dec", "parallax",
+            "acceleration_ra", "acceleration_ra_error",
+            "acceleration_dec", "acceleration_dec_error",
+            "significance", "gof", "ruwe",
+        ),
+        gotchas=(
+            "ADQL booleans (blended, rv_used_in_astrometry, tuwe_uncertainty_rescaled) require string literals 'true'/'false'.",
+            "solution_type is 'Acceleration7' (7-parameter constant acceleration) or 'Acceleration9' (9-parameter with jerk derivative).",
+        ),
+        column_aliases={
+            "nss_solution_type": "solution_type",
+            "pseudocolor": "pseudocolour",
+        },
+        notes="Gaia DR4 Non-Single Star astrometric acceleration (7- and 9-parameter) solutions.",
+    ),
     "gaiadr4.vari_microlensing": TableSchema(
         archive="gaia_dr4",
         table="gaiadr4.vari_microlensing",
@@ -935,6 +986,29 @@ SCHEMAS: dict[str, TableSchema] = {
         ),
         notes="TESS SPOC 2-minute light curves (_lc.fits) and Target Pixel Files (_tp.fits) on s3://stpubdata.",
     ),
+    "stpubdata.tess_spoc_hlsp": TableSchema(
+        archive="stpubdata_s3",
+        table="stpubdata.tess_spoc_hlsp",
+        endpoint=f"s3://{STSCI_S3_BUCKET}/mast/hlsp/tess-spoc",
+        id_col="TICID",
+        ra_col="RA_OBJ",
+        dec_col="DEC_OBJ",
+        response_format="fits",
+        columns=frozenset(
+            {
+                "TIME", "PDCSAP_FLUX", "PDCSAP_FLUX_ERR", "SAP_FLUX",
+                "SAP_FLUX_ERR", "SAP_BKG", "QUALITY", "MOM_CENTR1", "MOM_CENTR2",
+                "FLUX", "FLUX_BKG",
+            }
+        ),
+        default_select=("TIME", "PDCSAP_FLUX", "SAP_FLUX", "SAP_BKG", "QUALITY"),
+        gotchas=(
+            "Unsigned S3 prefix is mast/hlsp/tess-spoc/s{sector:04d}/target/{tic16[0:4]}/{tic16[4:8]}/{tic16[8:12]}/{tic16[12:16]}/ (note leading mast/hlsp/ and /target/ segment).",
+            "Provides both FFI light curves (_lc.fits) and Target Pixel Files (_tp.fits).",
+            "Filter cadences with QUALITY == 0.",
+        ),
+        notes="HLSP TESS-SPOC FFI light curves (_lc.fits) and Target Pixel Files (_tp.fits) on s3://stpubdata.",
+    ),
     "stpubdata.tess_qlp": TableSchema(
         archive="stpubdata_s3",
         table="stpubdata.tess_qlp",
@@ -1298,12 +1372,16 @@ def stpubdata_tess_prefix(tic_id: int | str, sector: int, pipeline: str = "spoc"
         raise ValueError(f"TESS sector must be positive, got {sector}")
     tic16 = f"{tic_num:016d}"
     sec4 = f"s{sec_num:04d}"
-    pipe = pipeline.strip().lower()
+    pipe = pipeline.strip().lower().replace("_", "-")
     if pipe == "spoc":
         return f"tess/public/tid/{sec4}/{tic16[0:4]}/{tic16[4:8]}/{tic16[8:12]}/{tic16[12:16]}/"
+    if pipe == "tess-spoc":
+        return f"mast/hlsp/tess-spoc/{sec4}/target/{tic16[0:4]}/{tic16[4:8]}/{tic16[8:12]}/{tic16[12:16]}/"
     if pipe == "qlp":
         return f"mast/hlsp/qlp/{sec4}/{tic16[0:4]}/{tic16[4:8]}/{tic16[8:12]}/{tic16[12:16]}/"
-    raise ValueError(f"Unsupported TESS S3 pipeline '{pipeline}'; expected 'spoc' or 'qlp'.")
+    raise ValueError(
+        f"Unsupported TESS S3 pipeline '{pipeline}'; expected 'spoc', 'tess-spoc', or 'qlp'."
+    )
 
 
 def stpubdata_kepler_prefix(kic_id: int, product: str = "lightcurves") -> str:

@@ -1311,6 +1311,97 @@ def _mc_encounter_null_kernel(
     return d_mins, step_mins
 
 
+@njit(cache=True, parallel=True)
+def _mc_encounter_both_kernel(
+    x1_0: np.ndarray,
+    v1_samples: np.ndarray,
+    x2_0: np.ndarray,
+    v2_samples: np.ndarray,
+    dt_myr: float,
+    n_steps: int,
+    start_step: int,
+    m_bul: float, a_bul: float,
+    m_dsk: float, a_dsk: float, b_dsk: float,
+    m_hal: float, r_hal: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Integrate n_mc velocity-scrambled orbit pairs in parallel and record min 3D distance."""
+    n_mc = v1_samples.shape[0]
+    d_mins = np.empty(n_mc, dtype=np.float64)
+    step_mins = np.empty(n_mc, dtype=np.int64)
+    for k in prange(n_mc):
+        x1, y1, z1 = x1_0[0], x1_0[1], x1_0[2]
+        vx1, vy1, vz1 = v1_samples[k, 0], v1_samples[k, 1], v1_samples[k, 2]
+        x2, y2, z2 = x2_0[0], x2_0[1], x2_0[2]
+        vx2, vy2, vz2 = v2_samples[k, 0], v2_samples[k, 1], v2_samples[k, 2]
+        best_d2 = 1e308
+        best_s = start_step
+        if start_step == 0:
+            dx = x2 - x1
+            dy = y2 - y1
+            dz = z2 - z1
+            best_d2 = dx * dx + dy * dy + dz * dz
+            best_s = 0
+        for s in range(1, n_steps + 1):
+            x1, y1, z1, vx1, vy1, vz1 = _rk4_step_mw(
+                x1, y1, z1, vx1, vy1, vz1, dt_myr,
+                m_bul, a_bul, m_dsk, a_dsk, b_dsk, m_hal, r_hal,
+            )
+            x2, y2, z2, vx2, vy2, vz2 = _rk4_step_mw(
+                x2, y2, z2, vx2, vy2, vz2, dt_myr,
+                m_bul, a_bul, m_dsk, a_dsk, b_dsk, m_hal, r_hal,
+            )
+            if s >= start_step:
+                dx = x2 - x1
+                dy = y2 - y1
+                dz = z2 - z1
+                d2 = dx * dx + dy * dy + dz * dz
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_s = s
+        d_mins[k] = math.sqrt(best_d2)
+        step_mins[k] = best_s
+    return d_mins, step_mins
+
+
+def _local_circular_velocity(
+    x_a: np.ndarray,
+    rot_sign: float,
+    par: tuple[float, ...],
+) -> np.ndarray:
+    """Return local Galactic circular velocity vector at ``x_a`` for ``rot_sign``."""
+    R = float(math.hypot(x_a[0], x_a[1]))
+    if R > 1e-6:
+        _, acc_r = mw_potential_and_acc(np.array([R, 0.0, 0.0]), params=par)
+        v_circ = math.sqrt(max(0.0, -R * float(acc_r[0])))
+        return np.array(
+            [rot_sign * v_circ * (x_a[1] / R), -rot_sign * v_circ * (x_a[0] / R), 0.0],
+            dtype=np.float64,
+        )
+    return np.zeros(3, dtype=np.float64)
+
+
+def _sample_isotropic_velocities(
+    x_a: np.ndarray,
+    v_a: np.ndarray,
+    rot_sign: float,
+    n_mc_i: int,
+    rng: np.random.Generator,
+    par: tuple[float, ...],
+) -> np.ndarray:
+    """Preserve Galactic co-rotation at ``x_a`` and isotropically scramble peculiar velocity."""
+    v_rot = _local_circular_velocity(x_a, rot_sign, par)
+    v_pec = v_a - v_rot
+    pec_speed = float(np.linalg.norm(v_pec))
+    dirs = rng.normal(size=(n_mc_i, 3))
+    if pec_speed == 0.0:
+        return np.ascontiguousarray(np.broadcast_to(v_rot, (n_mc_i, 3)).copy(), dtype=np.float64)
+    norms = np.linalg.norm(dirs, axis=1, keepdims=True)
+    return np.ascontiguousarray(
+        v_rot[None, :] + (dirs / np.maximum(norms, 1e-12)) * pec_speed,
+        dtype=np.float64,
+    )
+
+
 def mc_encounter_pvalue(
     x1: np.ndarray | Sequence[float],
     v1: np.ndarray | Sequence[float],
@@ -1321,6 +1412,7 @@ def mc_encounter_pvalue(
     n_steps: int = 1000,
     n_mc: int = 2000,
     t_min_myr: float = 0.0,
+    scramble: str = "both",
     velocity_pool: np.ndarray | None = None,
     seed: int = 42,
     params: tuple[float, ...] = DEFAULT_MW_PARAMS,
@@ -1332,15 +1424,36 @@ def mc_encounter_pvalue(
     ``d_min_obs_kpc``, then compares it against ``n_mc`` velocity-scrambled
     null orbits integrated in parallel with the identical kernel.
 
-    Note on ``t_min_myr``: When ``t_min_myr == 0.0`` (default), all null orbits
-    start at the same present-day position ``x2`` and therefore share an upper
-    bound ``d_min <= ||x1 - x2||`` at ``t = 0``. Set ``t_min_myr > 0.0`` (for
-    example ``0.5`` Myr) to exclude the present-day boundary and test strictly
-    past encounters.
+    Parameters
+    ----------
+    scramble : {"both", "second", "first"}
+        Controls which object velocities are randomized in the Monte Carlo null:
+
+        * ``"both"`` (default): Scrambles both ``v1`` and ``v2`` (preserving
+          each object's peculiar speed relative to local Galactic rotation, or
+          drawing both independently from ``velocity_pool``). Symmetric under
+          swapping ``(x1, v1)`` and ``(x2, v2)``, preventing order-dependent
+          p-value flips when comparing objects with very different peculiar
+          speeds (such as a runaway star and an open cluster).
+        * ``"second"``: Holds object 1 fixed on its observed orbit and scrambles
+          only ``v2`` (legacy one-sided test).
+        * ``"first"``: Holds object 2 fixed on its observed orbit and scrambles
+          only ``v1``.
+    t_min_myr : float
+        When ``t_min_myr == 0.0`` (default), all null orbits start at the same
+        present-day positions and share an upper bound ``d_min <= ||x1 - x2||``
+        at ``t = 0``. Set ``t_min_myr > 0.0`` (for example ``0.5`` Myr) to
+        exclude the present-day boundary and test strictly past encounters.
     """
     if isinstance(n_mc, bool) or int(n_mc) < 1:
         raise ValueError(f"n_mc must be >= 1, got {n_mc}")
     n_mc_i = int(n_mc)
+
+    if not isinstance(scramble, str):
+        raise ValueError(f"scramble must be 'both', 'second', or 'first', got {scramble!r}")
+    scr = scramble.strip().lower()
+    if scr not in {"both", "second", "first"}:
+        raise ValueError(f"scramble must be 'both', 'second', or 'first', got {scramble!r}")
 
     dt_f = float(dt_myr)
     if not math.isfinite(dt_f) or dt_f == 0.0:
@@ -1379,51 +1492,88 @@ def mc_encounter_pvalue(
     else:
         pool = None
 
-    t1, pos1, _ = _integrate_mw_orbit_single(
-        x1_a, v1_a, dt_back, n_steps_i,
-        par[0], par[1], par[2], par[3], par[4], par[5], par[6],
-    )
-
-    # Evaluate observed orbit through the identical distance kernel as null draws (zero ULP drift)
-    obs_d_arr, obs_step_arr = _mc_encounter_null_kernel(
-        pos1, x2_a, np.ascontiguousarray(v2_a[None, :], dtype=np.float64),
-        dt_back, n_steps_i, start_step,
-        par[0], par[1], par[2], par[3], par[4], par[5], par[6],
-    )
-    d_min_obs = float(obs_d_arr[0])
-    idx_min = int(obs_step_arr[0])
-    t_min_obs = float(t1[idx_min])
-
+    lz1 = float(x1_a[0] * v1_a[1] - x1_a[1] * v1_a[0])
+    lz2 = float(x2_a[0] * v2_a[1] - x2_a[1] * v2_a[0])
     rng = np.random.default_rng(seed)
-    if pool is not None:
-        pick = rng.integers(0, pool.shape[0], size=n_mc_i)
-        v2_samples = np.ascontiguousarray(pool[pick], dtype=np.float64)
-    else:
-        # Preserve Galactic co-rotation at x2 and isotropically scramble peculiar velocity v_pec
-        R2 = float(math.hypot(x2_a[0], x2_a[1]))
-        if R2 > 1e-6:
-            _, acc_r = mw_potential_and_acc(np.array([R2, 0.0, 0.0]), params=par)
-            v_circ = math.sqrt(max(0.0, -R2 * float(acc_r[0])))
-            # Match prograde Astropy Galactocentric sense: at (-R0, 0, 0), v_circ points along +y
-            # Detect rotation sign from star 1's Lz so both sign conventions stay consistent
-            lz1 = float(x1_a[0] * v1_a[1] - x1_a[1] * v1_a[0])
-            rot_sign = 1.0 if lz1 <= 0.0 else -1.0
-            v_rot = np.array([rot_sign * v_circ * (x2_a[1] / R2), -rot_sign * v_circ * (x2_a[0] / R2), 0.0])
+
+    if scr == "both":
+        # Evaluate observed orbit through the identical pair kernel as null draws (zero ULP drift)
+        obs_d_arr, obs_step_arr = _mc_encounter_both_kernel(
+            x1_a,
+            np.ascontiguousarray(v1_a[None, :], dtype=np.float64),
+            x2_a,
+            np.ascontiguousarray(v2_a[None, :], dtype=np.float64),
+            dt_back, n_steps_i, start_step,
+            par[0], par[1], par[2], par[3], par[4], par[5], par[6],
+        )
+        d_min_obs = float(obs_d_arr[0])
+        t_min_obs = float(int(obs_step_arr[0]) * dt_back)
+
+        if pool is not None:
+            pick1 = rng.integers(0, pool.shape[0], size=n_mc_i)
+            pick2 = rng.integers(0, pool.shape[0], size=n_mc_i)
+            v1_samples = np.ascontiguousarray(pool[pick1], dtype=np.float64)
+            v2_samples = np.ascontiguousarray(pool[pick2], dtype=np.float64)
         else:
-            v_rot = np.zeros(3, dtype=np.float64)
-        v_pec = v2_a - v_rot
-        pec_speed = float(np.linalg.norm(v_pec))
-        dirs = rng.normal(size=(n_mc_i, 3))
-        norms = np.linalg.norm(dirs, axis=1, keepdims=True)
-        v2_samples = np.ascontiguousarray(
-            v_rot[None, :] + (dirs / np.maximum(norms, 1e-12)) * pec_speed,
-            dtype=np.float64,
+            # Symmetric rotation-sense detection invariant under swapping (x1, v1) <-> (x2, v2)
+            rot_sign = 1.0 if (lz1 + lz2) <= 0.0 else -1.0
+            v1_samples = _sample_isotropic_velocities(x1_a, v1_a, rot_sign, n_mc_i, rng, par)
+            v2_samples = _sample_isotropic_velocities(x2_a, v2_a, rot_sign, n_mc_i, rng, par)
+
+        null_d_mins, _ = _mc_encounter_both_kernel(
+            x1_a, v1_samples, x2_a, v2_samples,
+            dt_back, n_steps_i, start_step,
+            par[0], par[1], par[2], par[3], par[4], par[5], par[6],
+        )
+    elif scr == "second":
+        t1, pos1, _ = _integrate_mw_orbit_single(
+            x1_a, v1_a, dt_back, n_steps_i,
+            par[0], par[1], par[2], par[3], par[4], par[5], par[6],
+        )
+        obs_d_arr, obs_step_arr = _mc_encounter_null_kernel(
+            pos1, x2_a, np.ascontiguousarray(v2_a[None, :], dtype=np.float64),
+            dt_back, n_steps_i, start_step,
+            par[0], par[1], par[2], par[3], par[4], par[5], par[6],
+        )
+        d_min_obs = float(obs_d_arr[0])
+        t_min_obs = float(t1[int(obs_step_arr[0])])
+
+        if pool is not None:
+            pick = rng.integers(0, pool.shape[0], size=n_mc_i)
+            v2_samples = np.ascontiguousarray(pool[pick], dtype=np.float64)
+        else:
+            rot_sign = 1.0 if lz1 <= 0.0 else -1.0
+            v2_samples = _sample_isotropic_velocities(x2_a, v2_a, rot_sign, n_mc_i, rng, par)
+
+        null_d_mins, _ = _mc_encounter_null_kernel(
+            pos1, x2_a, v2_samples, dt_back, n_steps_i, start_step,
+            par[0], par[1], par[2], par[3], par[4], par[5], par[6],
+        )
+    else:  # scr == "first"
+        t2, pos2, _ = _integrate_mw_orbit_single(
+            x2_a, v2_a, dt_back, n_steps_i,
+            par[0], par[1], par[2], par[3], par[4], par[5], par[6],
+        )
+        obs_d_arr, obs_step_arr = _mc_encounter_null_kernel(
+            pos2, x1_a, np.ascontiguousarray(v1_a[None, :], dtype=np.float64),
+            dt_back, n_steps_i, start_step,
+            par[0], par[1], par[2], par[3], par[4], par[5], par[6],
+        )
+        d_min_obs = float(obs_d_arr[0])
+        t_min_obs = float(t2[int(obs_step_arr[0])])
+
+        if pool is not None:
+            pick = rng.integers(0, pool.shape[0], size=n_mc_i)
+            v1_samples = np.ascontiguousarray(pool[pick], dtype=np.float64)
+        else:
+            rot_sign = 1.0 if lz2 <= 0.0 else -1.0
+            v1_samples = _sample_isotropic_velocities(x1_a, v1_a, rot_sign, n_mc_i, rng, par)
+
+        null_d_mins, _ = _mc_encounter_null_kernel(
+            pos2, x1_a, v1_samples, dt_back, n_steps_i, start_step,
+            par[0], par[1], par[2], par[3], par[4], par[5], par[6],
         )
 
-    null_d_mins, _ = _mc_encounter_null_kernel(
-        pos1, x2_a, v2_samples, dt_back, n_steps_i, start_step,
-        par[0], par[1], par[2], par[3], par[4], par[5], par[6],
-    )
     n_closer = int(np.sum(null_d_mins <= d_min_obs))
     p_value = (1.0 + n_closer) / (1.0 + n_mc_i)
     return {
@@ -1433,6 +1583,7 @@ def mc_encounter_pvalue(
         "n_closer": n_closer,
         "n_mc": n_mc_i,
         "t_min_myr": t_min_f,
+        "scramble": scr,
         "null_d_min_median_kpc": float(np.median(null_d_mins)),
         "null_d_min_p05_kpc": float(np.percentile(null_d_mins, 5.0)),
         "null_d_min_kpc": null_d_mins,
